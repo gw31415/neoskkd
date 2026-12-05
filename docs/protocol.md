@@ -150,7 +150,7 @@ goda-skk では `engine.Prefer` で包むと、sure のときだけ 1 位が前�
 
 ## ユーザー辞書の同期 (user_ops / user_apply)
 
-neoskkd はユーザー辞書を「候補の確定・削除の操作の記録」として持つ ([userdict.md](userdict.md))。端末どうしの同期 (CRDT サーバー) はこの 2 つで操作をやりとりする。`client` でユーザー辞書を選ぶのは lookup と同じ。
+neoskkd はユーザー辞書を「候補の確定・削除の操作の記録」として持つ ([userdict.md](userdict.md))。neoskkd どうしの同期は別の HTTP の口 (`--sync-listen` / `--sync-peer`、[sync.md](sync.md)) で行う。この 2 つはソケットから操作を出し入れする口で、手で控えを取ったり別の仕組みで同期したりするときに使う。`client` でユーザー辞書を選ぶのは lookup と同じ。
 
 ```json
 {"id": 9, "op": "user_ops", "client": "goda", "since": 0}

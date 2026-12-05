@@ -38,6 +38,9 @@ type Options struct {
 	// DeviceFile when empty.
 	Device     string
 	DeviceFile string
+	// Changed, if set, is called (without blocking) after this device
+	// records operations of its own: for the sync to send them soon.
+	Changed func()
 }
 
 // Store is a user dictionary kept as operations: it takes what the client
@@ -92,6 +95,10 @@ func Open(opt Options) (*Store, error) {
 	}
 	return s, nil
 }
+
+// DeviceName is the name of this computer in the stamps, read from path,
+// or made (hostname-random) and written there.
+func DeviceName(path string) (string, error) { return device(path) }
 
 func device(path string) (string, error) {
 	if b, err := os.ReadFile(path); err == nil && len(bytes.TrimSpace(b)) > 0 {
@@ -200,6 +207,7 @@ func (s *Store) Sync() error {
 		if err := s.record(ops); err != nil {
 			return err
 		}
+		s.changed(len(ops))
 	}
 	s.entries = s.st.entries()
 	if b == nil || next.same(&view{}) {
@@ -273,8 +281,15 @@ func (s *Store) applyOwn(ops []Op) error {
 	if err := s.record(ops); err != nil {
 		return err
 	}
+	s.changed(len(ops))
 	s.entries = s.st.entries()
 	return nil
+}
+
+func (s *Store) changed(n int) {
+	if n > 0 && s.opt.Changed != nil {
+		s.opt.Changed()
+	}
 }
 
 // List gives the readings that start with prefix, by reading.

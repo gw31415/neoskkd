@@ -21,7 +21,7 @@ goda-skk.vim ── Unix ソケット ──▶ neoskkd ─┬─ SKK 辞書 (my
 - [x] 大きな辞書を速く読む: mmap とハッシュ索引で 228 万見出しを 0.5 秒
 - [x] goda-skk.vim のクライアント (`neoskkdict`)
 - [x] ユーザー辞書を操作の記録 (CRDT) として持つ: 端末ごとの操作をどの順で混ぜても同じ辞書になる
-- [ ] ユーザー辞書の CRDT 同期: 端末どうしで操作をやりとりするサーバー (操作の出し入れ `user_ops` / `user_apply` まではある)
+- [x] ユーザー辞書の CRDT 同期: 端末どうしが tailnet の中で操作を送り合い、同じ辞書に収束する (`--sync-listen` / `--sync-peer`、[docs/sync.md](docs/sync.md))
 
 ## 候補の点数
 
@@ -102,6 +102,8 @@ bin/neoskkd --backend zenz --model ~/.local/share/neoskkd/sweet-zenz-v1.2-small-
 | `--socket PATH` | ソケット (既定 `$XDG_RUNTIME_DIR/neoskkd.sock`) |
 | `--state DIR` | ユーザー辞書の記録の置き場所 (既定 `~/.local/state/neoskkd`) |
 | `--take-user-dict CLIENT=PATH` | goda-skk のユーザー辞書のファイルを取り込む (下を参照) |
+| `--sync-listen ADDR` | ユーザー辞書の同期を tailnet のアドレスで受ける (`100.x.y.z:1179`、[docs/sync.md](docs/sync.md)) |
+| `--sync-peer URL` | 同期を受けている neoskkd とユーザー辞書を同期する (`http://host:1179`、くり返せる) |
 | `-v` | 引くたびにログを出す (入力中の文の末尾が出る) |
 
 ## goda-skk.vim から使う

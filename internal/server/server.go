@@ -36,7 +36,10 @@ type Engine struct {
 	// StateDir keeps the operations of the user dictionaries
 	// (userdict-<client>.jsonl) and the name of this device ("device").
 	StateDir string
-	userMu   sync.Mutex
+	// Changed, if set, is called when a user dictionary records
+	// operations of this device (for the sync).
+	Changed func()
+	userMu  sync.Mutex
 	// Verbose logs every lookup (with the text before it).
 	Verbose bool
 	// Params order the candidates by their priors until the model is
@@ -101,7 +104,40 @@ func (e *Engine) UserOptions(name string) userdict.Options {
 	return userdict.Options{
 		Log:        filepath.Join(e.StateDir, "userdict-"+name+".jsonl"),
 		DeviceFile: filepath.Join(e.StateDir, "device"),
+		Changed:    e.Changed,
 	}
+}
+
+// UserStore is the user dictionary of client; with create, opened (made)
+// if it is not. nil when it cannot be.
+func (e *Engine) UserStore(client string, create bool) *userdict.Store {
+	return e.user(client, create)
+}
+
+// Clients are the names of the user dictionaries: those open, and those
+// recorded in StateDir.
+func (e *Engine) Clients() []string {
+	e.userMu.Lock()
+	names := map[string]bool{}
+	for n := range e.User {
+		names[n] = true
+	}
+	e.userMu.Unlock()
+	if e.StateDir != "" {
+		m, _ := filepath.Glob(filepath.Join(e.StateDir, "userdict-*.jsonl"))
+		for _, p := range m {
+			n := strings.TrimSuffix(strings.TrimPrefix(filepath.Base(p), "userdict-"), ".jsonl")
+			if ClientName(n) == n {
+				names[n] = true
+			}
+		}
+	}
+	out := make([]string, 0, len(names))
+	for n := range names {
+		out = append(out, n)
+	}
+	slices.Sort(out)
+	return out
 }
 
 // user is the user dictionary of client; with create, opened if it is not

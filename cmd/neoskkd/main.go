@@ -18,6 +18,8 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"net/http"
+	"net/netip"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -31,6 +33,7 @@ import (
 	"github.com/gw31415/neoskkd/internal/server"
 	"github.com/gw31415/neoskkd/internal/shunti"
 	"github.com/gw31415/neoskkd/internal/userdict"
+	"github.com/gw31415/neoskkd/internal/usersync"
 	"github.com/gw31415/neoskkd/protocol"
 )
 
@@ -182,6 +185,12 @@ func serve(args []string) error {
 	var users list
 	fs.Var(&users, "take-user-dict", "opt in to take a client's own user dictionary file: what it learns there becomes operations, and the file is emptied, so the client puts nothing learned first (for a client that cannot send learn/purge): CLIENT=PATH (repeat; ':euc-jp' after PATH for EUC-JP)")
 	stateDir := fs.String("state", userdict.DefaultStateDir(), "where the operations of the user dictionaries and the name of this device are kept")
+	syncListen := fs.String("sync-listen", "", "serve the sync of the user dictionaries over HTTP on this address (a tailnet address, \"100.x.y.z:1179\"); retried until it can listen")
+	var syncAllow list
+	fs.Var(&syncAllow, "sync-allow", "addresses allowed to sync, as CIDR (repeat; default: those of Tailscale and the loopback)")
+	var peers list
+	fs.Var(&peers, "sync-peer", "sync the user dictionaries with the neoskkd serving at this URL (\"http://oci:1179\"; repeat for more)")
+	syncEvery := fs.Duration("sync-every", time.Minute, "time between two syncs with a peer (a confirmation syncs within a second)")
 	fs.Parse(args)
 
 	ds, err := c.openDicts()
@@ -192,6 +201,18 @@ func serve(args []string) error {
 	defer e.Close()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	var kicks []chan struct{}
+	for range peers {
+		kicks = append(kicks, make(chan struct{}, 1))
+	}
+	e.Changed = func() {
+		for _, k := range kicks {
+			select {
+			case k <- struct{}{}:
+			default:
+			}
+		}
+	}
 	for _, u := range users {
 		client, path, ok := strings.Cut(u, "=")
 		if !ok {
@@ -210,6 +231,30 @@ func serve(args []string) error {
 		}
 		go st.Watch(ctx)
 		e.User[name] = st
+	}
+	if *syncListen != "" || len(peers) > 0 {
+		dev, err := userdict.DeviceName(filepath.Join(*stateDir, "device"))
+		if err != nil {
+			return err
+		}
+		if *syncListen != "" {
+			allow := usersync.Tailnet
+			if len(syncAllow) > 0 {
+				allow = nil
+				for _, a := range syncAllow {
+					p, err := netip.ParsePrefix(a)
+					if err != nil {
+						return fmt.Errorf("--sync-allow %s: %w", a, err)
+					}
+					allow = append(allow, p)
+				}
+			}
+			go serveSync(ctx, *syncListen, &usersync.Handler{Stores: e, Device: dev, Allow: allow})
+		}
+		for i, u := range peers {
+			p := &usersync.Peer{URL: u, Stores: e, Device: dev, State: usersync.StateFile(*stateDir, u), Every: *syncEvery, Kick: kicks[i]}
+			go p.Run(ctx)
+		}
 	}
 	l, err := server.Listen(*socket)
 	if err != nil {
@@ -236,6 +281,36 @@ func serve(args []string) error {
 		e.SetRanker(rank.New(m, c.rankParams(false)), modelName(c.model))
 	}()
 	return e.Serve(ctx, l)
+}
+
+// serveSync serves the sync on addr until ctx is done, trying again while
+// it cannot listen (the tailnet not up yet).
+func serveSync(ctx context.Context, addr string, h http.Handler) {
+	srv := &http.Server{Addr: addr, Handler: h, ReadHeaderTimeout: 10 * time.Second}
+	go func() {
+		<-ctx.Done()
+		srv.Close()
+	}()
+	failed := ""
+	for ctx.Err() == nil {
+		l, err := net.Listen("tcp", addr)
+		if err != nil {
+			if err.Error() != failed {
+				log.Printf("sync: %v (trying again)", err)
+				failed = err.Error()
+			}
+			select {
+			case <-ctx.Done():
+			case <-time.After(10 * time.Second):
+			}
+			continue
+		}
+		log.Printf("sync: serving on %s", addr)
+		if err := srv.Serve(l); err != nil && ctx.Err() == nil && err != http.ErrServerClosed {
+			log.Printf("sync: %v", err)
+		}
+		return
+	}
 }
 
 type benchCase struct {

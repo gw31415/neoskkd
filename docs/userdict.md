@@ -7,7 +7,7 @@ IME は確定・単語登録・削除を `learn`・`register`・`purge` で neos
 ```
 goda ──学習して書く──▶ user-jisyo.utf8 ──取り込む──▶ 操作 ──▶ 記録 (~/.local/state/neoskkd/userdict-goda.jsonl)
   ▲                         │                                   ▲
-  └── 変換ごとに読み直す ◀── 空の辞書に差し替える                  └── user_apply (ほかの端末)
+  └── 変換ごとに読み直す ◀── 空の辞書に差し替える                  └── 同期 (ほかの端末、[sync.md](sync.md))
 ```
 
 ## goda のファイルの取り込み (`--take-user-dict`)
@@ -42,7 +42,9 @@ score = モデルの点数 + prior   (文脈があるとき、上位 k 個)
 ## 使い方
 
 ```sh
-neoskkd [--state ~/.local/state/neoskkd] [--take-user-dict goda=~/.skk/user-jisyo.utf8] ...
+neoskkd [--state ~/.local/state/neoskkd] [--take-user-dict goda=~/.skk/user-jisyo.utf8] [--sync-listen ADDR | --sync-peer URL] ...
 ```
 
 `--take-user-dict` を付けたときは、goda の `UserDictionary` を同じファイルにする。`:euc-jp` を付けると EUC-JP のファイルも読む。付けないクライアントのユーザー辞書は、最初の `learn` などで作られる。
+
+端末どうしの同期は [sync.md](sync.md)。

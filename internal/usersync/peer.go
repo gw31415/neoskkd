@@ -55,6 +55,7 @@ const batch = 2000
 // is done.
 func (p *Peer) Run(ctx context.Context) {
 	p.load()
+	p.lastErr = "not yet" // log the first result
 	t := time.NewTicker(p.Every)
 	defer t.Stop()
 	for {

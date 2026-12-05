@@ -12,7 +12,7 @@
 // the append-only records), so after a disconnection both sides catch up
 // from where they were.
 //
-//	GET  /v1/stream?device=D&cursor.C=OFF.EPOCH...  text/event-stream: hello, ops
+//	GET  /v1/stream?cursor.C=OFF.EPOCH...  text/event-stream: hello, ops
 //	POST /v1/ops?client=C  {"ops": [...]}           {"device"}
 package usersync
 
@@ -180,7 +180,6 @@ func (h *Handler) stream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := r.URL.Query()
-	peer := q.Get("device")
 	cursors := map[string]userdict.Cursor{}
 	for k, v := range q {
 		if c, ok := strings.CutPrefix(k, "cursor."); ok && len(v) > 0 {
@@ -221,7 +220,7 @@ func (h *Handler) stream(w http.ResponseWriter, r *http.Request) {
 			return nil
 		}
 		for {
-			b, err := st.OpsAfter(cursors[client], batch, peer)
+			b, err := st.OpsAfter(cursors[client], batch, nil)
 			if err != nil {
 				log.Printf("sync: %s: %v", client, err)
 				return nil

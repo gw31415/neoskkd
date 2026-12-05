@@ -139,8 +139,9 @@ func TestClientChanges(t *testing.T) {
 	if e, _ := s.Lookup("きk"); e.Candidates[0].Word != "聞" || len(e.Blocks["く"]) != 2 {
 		t.Errorf("%+v", e)
 	}
-	// The ages in use: 講演 the two confirmations of 聞 after it, 公演 also the two of 講演.
-	if e, _ := s.Lookup("こうえん"); e.Candidates[0].Since != 2 || e.Candidates[1].Since != 4 {
+	// The ages in use: 講演 the confirmation of 聞 after it (once, though
+	// recorded with its block), 公演 also the two of 講演.
+	if e, _ := s.Lookup("こうえん"); e.Candidates[0].Since != 1 || e.Candidates[1].Since != 3 {
 		t.Errorf("%+v", e.Candidates)
 	}
 

@@ -131,8 +131,13 @@ type Entry struct {
 
 // entries are the readings of the state, by midashi ("おおi").
 func (s *state) entries() map[string]*Entry {
+	// The confirmations of the entries' candidates: one a confirmation
+	// (that of a block is the same one again, with the okurigana).
 	var all []Stamp
-	for _, c := range s.cells {
+	for k, c := range s.cells {
+		if k.block != "" {
+			continue
+		}
 		for st := range c.confirms {
 			all = append(all, st)
 		}

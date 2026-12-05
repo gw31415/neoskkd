@@ -27,9 +27,9 @@ type Batch struct {
 }
 
 // OpsAfter gives up to limit operations recorded after c (0: no limit),
-// leaving out those of device skip (the asker's own). A cursor of another
-// record, or past its end, starts from the beginning.
-func (s *Store) OpsAfter(c Cursor, limit int, skip string) (Batch, error) {
+// those keep keeps (nil: all). A cursor of another record, or past its
+// end, starts from the beginning.
+func (s *Store) OpsAfter(c Cursor, limit int, keep func(Op) bool) (Batch, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	f, err := os.Open(s.opt.Log)
@@ -68,7 +68,7 @@ func (s *Store) OpsAfter(c Cursor, limit int, skip string) (Batch, error) {
 		}
 		out.Next.Off += int64(len(line))
 		var op Op
-		if json.Unmarshal(line, &op) != nil || op.Dev == skip {
+		if json.Unmarshal(line, &op) != nil || keep != nil && !keep(op) {
 			continue
 		}
 		out.Ops = append(out.Ops, op)
@@ -94,4 +94,17 @@ func firstStamp(f *os.File) (string, error) {
 			return fmt.Sprintf("%d-%s", op.T, op.Dev), nil
 		}
 	}
+}
+
+// Epoch names the record now ("" while it is empty): see Cursor.
+func (s *Store) Epoch() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	f, err := os.Open(s.opt.Log)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	e, _ := firstStamp(f)
+	return e
 }

@@ -4,7 +4,9 @@ import (
 	"context"
 	"fmt"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -39,6 +41,9 @@ func view(e *server.Engine, client string) string {
 		out += k + ":"
 		for _, c := range en.Candidates {
 			out += fmt.Sprintf(" %s×%d", c.Word, c.Count)
+			if c.Since > 0 {
+				out += fmt.Sprintf("(%d)", c.Since)
+			}
 		}
 		out += "\n"
 	}
@@ -111,11 +116,11 @@ func TestConverge(t *testing.T) {
 		t.Fatal(ok, err)
 	}
 	until(t, "deleted on the other peer", func() bool {
-		return same() && view(pa, "goda") == view(b, "goda") && view(pa, "goda") == "かんじ: 漢字×1\nこうえん: 公演×1\n"
+		return same() && view(pa, "goda") == view(b, "goda") && view(pa, "goda") == "かんじ: 漢字×1(3)\nこうえん: 公演×1\n"
 	})
 	time.Sleep(100 * time.Millisecond)
 	ops, _ := pa.UserStore("goda", false).Ops(0)
-	if len(ops) != 4 { // 漢字, 講演, 公演, the deletion: each once
+	if len(ops) != 4 { // 漢字, 講演, 公演, the deletion: each once, though they came back
 		t.Fatalf("a has %d operations, not 4: %v", len(ops), ops)
 	}
 }
@@ -129,28 +134,45 @@ func TestReconnect(t *testing.T) {
 	p := &Peer{URL: srv1.URL, Stores: a, Device: device(t, a), State: StateFile(a.StateDir, "http://hub")}
 	p.init()
 	p.load()
-	run := func(url string) {
+	// run connects to url until stop.
+	run := func(url string) (stop func()) {
 		t.Helper()
 		p.URL = url
 		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-		ready := make(chan struct{})
-		go p.session(ctx, ready)
+		ready, done := make(chan struct{}), make(chan struct{})
+		go func() { p.session(ctx, ready); close(done) }()
 		select {
 		case <-ready:
 		case <-time.After(5 * time.Second):
 			t.Fatal("no hello")
 		}
+		var once sync.Once
+		stop = func() { once.Do(func() { cancel(); <-done }) }
+		t.Cleanup(stop)
+		return stop
 	}
-	run(srv1.URL)
+	stop := run(srv1.URL)
 	until(t, "sent", func() bool { return view(h1, "goda") == "かんじ: 漢字×1\n" })
+	stop()
 	learn(t, h1, "goda", "こうえん", "講演") // while a is away
-	run(srv1.URL)
-	until(t, "caught up", func() bool { return view(a, "goda") == view(h1, "goda") })
+	learn(t, a, "goda", "きしゃ", "記者")
+	stop = run(srv1.URL)
+	until(t, "caught up", func() bool { w := view(a, "goda"); return w == view(h1, "goda") && len(w) > 40 })
+	stop()
 
+	// A hub made again gets everything, the hub's own operations too.
 	h2, srv2 := hub(t)
-	run(srv2.URL)
+	stop = run(srv2.URL)
 	until(t, "sent again", func() bool { return view(h2, "goda") == view(a, "goda") })
+	stop()
+
+	// This device's record lost: it takes everything again.
+	a.Close()
+	os.Remove(filepath.Join(a.StateDir, "userdict-goda.jsonl"))
+	a.User = nil
+	stop = run(srv2.URL)
+	until(t, "taken again", func() bool { return view(a, "goda") == view(h2, "goda") })
+	stop()
 }
 
 func TestForbidden(t *testing.T) {
@@ -163,4 +185,32 @@ func TestForbidden(t *testing.T) {
 	if err := p.session(context.Background(), nil); err == nil {
 		t.Fatal("synced with an address not allowed")
 	}
+}
+
+// A backlog larger than a batch, on both sides, goes over in batches.
+func TestBacklog(t *testing.T) {
+	h, srv := hub(t)
+	a := engine(t)
+	// Recorded at once (Learn writes the record each time: slow).
+	bulk := func(e *server.Engine, dev, midashi string) {
+		var ops []userdict.Op
+		for i := range 2*batch + 10 {
+			ops = append(ops, userdict.Op{Kind: userdict.Confirm, Midashi: fmt.Sprintf("%s%d", midashi, i), Word: "語", Raw: "語", Stamp: userdict.Stamp{T: int64(i + 1), Dev: dev}})
+		}
+		if err := e.UserStore("goda", true).Apply(ops); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bulk(h, device(t, h), "はぶ")
+	bulk(a, device(t, a), "えー")
+	p := &Peer{URL: srv.URL, Stores: a, Device: device(t, a), State: StateFile(a.StateDir, "http://hub")}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	t0 := time.Now()
+	go func() { p.Run(ctx); close(done) }()
+	t.Cleanup(func() { cancel(); <-done })
+	until(t, "caught up", func() bool {
+		return len(h.UserStore("goda", false).List("")) == 2*(2*batch+10) && len(a.UserStore("goda", false).List("")) == 2*(2*batch+10)
+	})
+	t.Logf("caught up in %v", time.Since(t0))
 }

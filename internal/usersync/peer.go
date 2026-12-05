@@ -45,8 +45,11 @@ type Peer struct {
 type cursors struct {
 	// Remote is the hub's device name: another (its state made again)
 	// starts both over.
-	Remote  string          `json:"remote,omitempty"`
+	Remote string `json:"remote,omitempty"`
+	// Sent: this device's record, up to where its own operations were
+	// sent. All: send those of every device, to a hub made again.
 	Sent    userdict.Cursor `json:"sent"`
+	All     bool            `json:"all,omitempty"`
 	Fetched userdict.Cursor `json:"fetched"`
 }
 
@@ -103,6 +106,8 @@ func (p *Peer) Run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-time.After(wait):
+		case <-p.ring:
+			// Something to send: try now (it is sent at the hello).
 		}
 		wait = min(wait*2, time.Minute)
 	}
@@ -134,13 +139,26 @@ type event struct {
 // idle is how long a stream may say nothing (the hub beats more often).
 const idle = 3 * heartbeat
 
+// wakeCheck is how often a session looks whether the computer slept.
+const wakeCheck = 5 * time.Second
+
 // session streams until it breaks. ready, if set, is closed when the
 // peer caught up (for tests).
 func (p *Peer) session(ctx context.Context, ready chan<- struct{}) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	q := url.Values{"device": {p.Device}}
+	q := url.Values{}
 	for c, cur := range p.cursors {
+		// This device's record made again (removed): take everything
+		// again, and send what it has from its start.
+		epoch := ""
+		if st := p.Stores.UserStore(c, false); st != nil {
+			epoch = st.Epoch()
+		}
+		if cur.Sent.Epoch != epoch {
+			*cur = cursors{Remote: cur.Remote}
+			p.save()
+		}
 		if cur.Fetched.Epoch != "" {
 			q.Set("cursor."+c, FormatCursor(cur.Fetched))
 		}
@@ -166,6 +184,11 @@ func (p *Peer) session(ctx context.Context, ready chan<- struct{}) error {
 	go func() { readErr <- readEvents(resp.Body, events, alive) }()
 	timer := time.NewTimer(idle)
 	defer timer.Stop()
+	// The computer slept (the wall clock jumped ahead of the monotonic
+	// one): the connection is likely dead, though it does not know yet.
+	tick := time.NewTicker(wakeCheck)
+	defer tick.Stop()
+	last := time.Now()
 
 	var remote string
 	for {
@@ -179,6 +202,11 @@ func (p *Peer) session(ctx context.Context, ready chan<- struct{}) error {
 			return fmt.Errorf("stream: %w", err)
 		case <-timer.C:
 			return errors.New("stream: the hub says nothing")
+		case now := <-tick.C:
+			if now.Round(0).Sub(last.Round(0))-now.Sub(last) > wakeCheck {
+				return errors.New("stream: woke from sleep")
+			}
+			last = now
 		case <-alive:
 			timer.Reset(idle)
 		case ev := <-events:
@@ -223,6 +251,11 @@ func (p *Peer) session(ctx context.Context, ready chan<- struct{}) error {
 				}
 				cur.Fetched = oe.Next
 				p.save()
+				// Mark them sent: they are not this device's (and keep the
+				// record's epoch in the cursor).
+				if err := p.send(ctx, oe.Client, remote); err != nil {
+					return err
+				}
 			}
 		case <-p.ring:
 			if remote == "" {
@@ -273,11 +306,12 @@ func readEvents(r io.Reader, out chan<- event, alive chan<- struct{}) error {
 func (p *Peer) cursor(client, remote string) *cursors {
 	cur := p.cursors[client]
 	if cur == nil {
-		cur = &cursors{Remote: remote}
+		cur = &cursors{Remote: remote, All: true}
 		p.cursors[client] = cur
 	}
 	if cur.Remote != remote {
-		*cur = cursors{Remote: remote}
+		// Another hub (or the first): it may lack any operation here.
+		*cur = cursors{Remote: remote, All: true}
 		p.save()
 	}
 	return cur
@@ -290,8 +324,12 @@ func (p *Peer) send(ctx context.Context, client, remote string) error {
 		return nil
 	}
 	cur := p.cursor(client, remote)
+	keep := func(op userdict.Op) bool { return op.Dev == p.Device }
+	if cur.All {
+		keep = func(op userdict.Op) bool { return op.Dev != remote }
+	}
 	for {
-		b, err := st.OpsAfter(cur.Sent, batch, remote)
+		b, err := st.OpsAfter(cur.Sent, batch, keep)
 		if err != nil {
 			return err
 		}
@@ -305,6 +343,10 @@ func (p *Peer) send(ctx context.Context, client, remote string) error {
 			p.save()
 		}
 		if !b.More {
+			if cur.All {
+				cur.All = false
+				p.save()
+			}
 			return nil
 		}
 	}

@@ -66,7 +66,10 @@ func (e *Engine) order() *rank.Ranker {
 
 // learned is the candidates of the user dictionary for midashi: with okuri,
 // the confirmations of those confirmed with it.
-func (e *Engine) learned(client, midashi, okuri string) []userdict.Learned {
+func (e *Engine) learned(client, midashi, okuri string, noUser bool) []userdict.Learned {
+	if noUser {
+		return nil
+	}
 	u, ok := e.user(client, false).Lookup(midashi)
 	if !ok {
 		return nil
@@ -206,6 +209,49 @@ func (e *Engine) userList(req protocol.Request) protocol.Response {
 	return resp
 }
 
+// reverse gives the readings of the user dictionary that have the
+// candidate's text, the latest confirmed first, each with that candidate.
+func (e *Engine) reverse(req protocol.Request) protocol.Response {
+	resp := protocol.Response{ID: req.ID}
+	if req.Candidate == nil || req.Candidate.Text == "" {
+		resp.Error = "candidate.text is needed"
+		return resp
+	}
+	u := e.user(req.Client, false)
+	type found struct {
+		ent  protocol.Entry
+		last time.Time
+	}
+	var fs []found
+	for _, k := range u.List("") {
+		ue, ok := u.Lookup(k)
+		if !ok {
+			continue
+		}
+		for _, c := range ue.Candidates {
+			if c.Word != req.Candidate.Text {
+				continue
+			}
+			typ := protocol.TypeNasi
+			if _, cons := jisyo.SplitMidashi(k); cons != "" {
+				typ = protocol.TypeAri
+			}
+			fs = append(fs, found{protocol.Entry{Type: typ, Word: k, Candidates: []protocol.Candidate{
+				{Text: c.Word, Annotation: c.Annotation, Kind: string(c.Kind), From: protocol.FromUser, Count: c.Count},
+			}}, c.Last})
+			break
+		}
+	}
+	slices.SortStableFunc(fs, func(a, b found) int { return b.last.Compare(a.last) })
+	for _, f := range fs {
+		resp.Entries = append(resp.Entries, f.ent)
+		if req.N > 0 && len(resp.Entries) >= req.N {
+			break
+		}
+	}
+	return resp
+}
+
 // Handle answers a request.
 func (e *Engine) Handle(req protocol.Request) protocol.Response {
 	switch req.Op {
@@ -221,6 +267,8 @@ func (e *Engine) Handle(req protocol.Request) protocol.Response {
 		return e.learn(req)
 	case protocol.OpUserList:
 		return e.userList(req)
+	case protocol.OpReverse:
+		return e.reverse(req)
 	}
 	return protocol.Response{ID: req.ID, Error: fmt.Sprintf("unknown op %q", req.Op)}
 }
@@ -230,6 +278,7 @@ var Features = []string{
 	protocol.FeatureLookup, protocol.FeatureOkuri, protocol.FeatureAnnotation,
 	protocol.FeatureClient, protocol.FeatureAfter, protocol.FeatureComplete,
 	protocol.FeatureUserOps, protocol.FeatureLearn, protocol.FeatureUserList,
+	protocol.FeatureNoUser, protocol.FeatureReverse,
 }
 
 // maxComplete bounds the entries of a completion without n.
@@ -249,7 +298,10 @@ func (e *Engine) complete(req protocol.Request) protocol.Response {
 	if limit <= 0 {
 		limit = maxComplete
 	}
-	u := e.user(req.Client, false)
+	var u *userdict.Store
+	if !req.NoUser {
+		u = e.user(req.Client, false)
+	}
 	keys := append(u.Complete(req.Prefix), e.Dicts.Complete(req.Prefix, limit)...)
 	slices.Sort(keys)
 	keys = slices.Compact(keys)
@@ -259,7 +311,7 @@ func (e *Engine) complete(req protocol.Request) protocol.Response {
 	r := rank.New(nil, e.Params)
 	for _, k := range keys {
 		ent := protocol.Entry{Word: k}
-		res, _ := r.Rank(rank.Query{Reading: k}, rank.Merge(e.learned(req.Client, k, ""), e.Dicts.Lookup(k).Candidates))
+		res, _ := r.Rank(rank.Query{Reading: k}, rank.Merge(e.learned(req.Client, k, "", req.NoUser), e.Dicts.Lookup(k).Candidates))
 		for _, c := range res.Candidates {
 			ent.Candidates = append(ent.Candidates, protocol.Candidate{Text: c.Word, Annotation: c.Annotation, Kind: string(c.Kind), From: string(c.From)})
 		}
@@ -334,7 +386,7 @@ func (e *Engine) lookup(req protocol.Request) protocol.Response {
 		return resp
 	}
 	dict := e.Dicts.Lookup(req.Word).Ordered(req.Okuri)
-	cands := rank.Merge(e.learned(req.Client, req.Word, req.Okuri), dict)
+	cands := rank.Merge(e.learned(req.Client, req.Word, req.Okuri, req.NoUser), dict)
 	res, err := e.order().Rank(q, cands)
 	if err != nil {
 		log.Printf("%s: %v (the priors only)", req.Word, err)

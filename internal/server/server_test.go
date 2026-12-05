@@ -204,3 +204,34 @@ func TestLearn(t *testing.T) {
 		}
 	}
 }
+
+func TestNoUserAndReverse(t *testing.T) {
+	e := engine(t)
+	defer e.Close()
+	// no_user: the dictionaries only, in their order (a private mode).
+	r := e.Handle(protocol.Request{Op: "lookup", Type: "nasi", Word: "こうえん", NoUser: true})
+	if len(r.Candidates) != 5 || r.Candidates[0].Text != "公園" || r.Candidates[2].Text != "公演" || r.Candidates[2].From != "dict" {
+		t.Errorf("lookup: %+v", r.Candidates)
+	}
+	e.Handle(protocol.Request{Op: "register", Word: "こうえんかい", Client: "macskk", Candidate: &protocol.Candidate{Text: "講演会"}})
+	if r := e.Handle(protocol.Request{Op: "complete", Prefix: "こうえ", Client: "macskk", NoUser: true}); len(r.Entries) != 1 || r.Entries[0].Word != "こうえん" {
+		t.Errorf("complete: %+v", r.Entries)
+	}
+	if r := e.Handle(protocol.Request{Op: "complete", Prefix: "こうえ", Client: "macskk"}); len(r.Entries) != 2 || r.Entries[1].Word != "こうえんかい" {
+		t.Errorf("complete: %+v", r.Entries)
+	}
+
+	// reverse: the readings of the user dictionary, the latest first.
+	e.Handle(protocol.Request{Op: "learn", Type: "ari", Word: "きk", Okuri: "く", Client: "macskk", Candidate: &protocol.Candidate{Text: "聞"}})
+	e.Handle(protocol.Request{Op: "learn", Word: "ぶん", Client: "macskk", Candidate: &protocol.Candidate{Text: "聞"}})
+	r = e.Handle(protocol.Request{Op: "reverse", Client: "macskk", Candidate: &protocol.Candidate{Text: "聞"}})
+	if len(r.Entries) != 2 || r.Entries[0].Word != "ぶん" || r.Entries[1].Word != "きk" || r.Entries[1].Type != "ari" {
+		t.Errorf("reverse: %+v", r.Entries)
+	}
+	if r := e.Handle(protocol.Request{Op: "reverse", Client: "macskk", Candidate: &protocol.Candidate{Text: "公園"}}); r.Error != "" || len(r.Entries) != 0 {
+		t.Errorf("not in the user dictionary: %+v", r)
+	}
+	if r := e.Handle(protocol.Request{Op: "reverse", Client: "macskk"}); r.Error == "" {
+		t.Error("no candidate: no error")
+	}
+}

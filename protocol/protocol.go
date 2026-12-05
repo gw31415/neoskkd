@@ -25,6 +25,8 @@ const (
 	FeatureUserOps    = "user_ops"   // ops user_ops and user_apply
 	FeatureLearn      = "learn"      // ops learn, register and purge
 	FeatureUserList   = "user_list"  // op user_list
+	FeatureNoUser     = "no_user"    // no_user of lookup and complete
+	FeatureReverse    = "reverse"    // op reverse
 )
 
 // Ops.
@@ -45,6 +47,9 @@ const (
 	OpPurge = "purge"
 	// OpUserList gives the readings of the user dictionary.
 	OpUserList = "user_list"
+	// OpReverse gives the readings of the user dictionary that have a
+	// candidate.
+	OpReverse = "reverse"
 )
 
 // Types of a reading.
@@ -66,13 +71,16 @@ type Request struct {
 	After  string `json:"after,omitempty"`
 	Client string `json:"client,omitempty"`
 	N      int    `json:"n,omitempty"`
+	// NoUser leaves the user dictionary out of lookup and complete (a
+	// client's private mode): neither its words nor its confirmations.
+	NoUser bool `json:"no_user,omitempty"`
 
 	// complete, user_list
 	Prefix string `json:"prefix,omitempty"`
 
 	// learn, register, purge (with type, word, okuri, client): the
 	// candidate, as lookup gives it (text and annotation; kind is not
-	// needed). For purge, only text counts.
+	// needed). For purge and reverse, only text counts.
 	Candidate *Candidate `json:"candidate,omitempty"`
 
 	// user_ops, user_apply (with client)

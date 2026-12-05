@@ -189,8 +189,7 @@ func serve(args []string) error {
 	var syncAllow list
 	fs.Var(&syncAllow, "sync-allow", "addresses allowed to sync, as CIDR (repeat; default: those of Tailscale and the loopback)")
 	var peers list
-	fs.Var(&peers, "sync-peer", "sync the user dictionaries with the neoskkd serving at this URL (\"http://oci:1179\"; repeat for more)")
-	syncEvery := fs.Duration("sync-every", time.Minute, "time between two syncs with a peer (a confirmation syncs within a second)")
+	fs.Var(&peers, "sync-peer", "sync the user dictionaries with the neoskkd serving at this URL (\"http://oci:1179\"; repeat for more), as they change")
 	fs.Parse(args)
 
 	ds, err := c.openDicts()
@@ -201,16 +200,39 @@ func serve(args []string) error {
 	defer e.Close()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	var kicks []chan struct{}
-	for range peers {
-		kicks = append(kicks, make(chan struct{}, 1))
-	}
-	e.Changed = func() {
-		for _, k := range kicks {
-			select {
-			case k <- struct{}{}:
-			default:
+	var hub *usersync.Handler
+	var hubPeers []*usersync.Peer
+	e.Changed = func(client string, own bool) {
+		if hub != nil {
+			hub.Changed(client)
+		}
+		if own {
+			for _, p := range hubPeers {
+				p.Changed(client)
 			}
+		}
+	}
+	if *syncListen != "" || len(peers) > 0 {
+		dev, err := userdict.DeviceName(filepath.Join(*stateDir, "device"))
+		if err != nil {
+			return err
+		}
+		if *syncListen != "" {
+			allow := usersync.Tailnet
+			if len(syncAllow) > 0 {
+				allow = nil
+				for _, a := range syncAllow {
+					p, err := netip.ParsePrefix(a)
+					if err != nil {
+						return fmt.Errorf("--sync-allow %s: %w", a, err)
+					}
+					allow = append(allow, p)
+				}
+			}
+			hub = &usersync.Handler{Stores: e, Device: dev, Allow: allow}
+		}
+		for _, u := range peers {
+			hubPeers = append(hubPeers, &usersync.Peer{URL: u, Stores: e, Device: dev, State: usersync.StateFile(*stateDir, u)})
 		}
 	}
 	for _, u := range users {
@@ -232,29 +254,13 @@ func serve(args []string) error {
 		go st.Watch(ctx)
 		e.User[name] = st
 	}
-	if *syncListen != "" || len(peers) > 0 {
-		dev, err := userdict.DeviceName(filepath.Join(*stateDir, "device"))
-		if err != nil {
-			return err
-		}
-		if *syncListen != "" {
-			allow := usersync.Tailnet
-			if len(syncAllow) > 0 {
-				allow = nil
-				for _, a := range syncAllow {
-					p, err := netip.ParsePrefix(a)
-					if err != nil {
-						return fmt.Errorf("--sync-allow %s: %w", a, err)
-					}
-					allow = append(allow, p)
-				}
-			}
-			go serveSync(ctx, *syncListen, &usersync.Handler{Stores: e, Device: dev, Allow: allow})
-		}
-		for i, u := range peers {
-			p := &usersync.Peer{URL: u, Stores: e, Device: dev, State: usersync.StateFile(*stateDir, u), Every: *syncEvery, Kick: kicks[i]}
-			go p.Run(ctx)
-		}
+	// The sync, once the user dictionaries taken are open (else it would
+	// open their records again).
+	if hub != nil {
+		go serveSync(ctx, *syncListen, hub)
+	}
+	for _, p := range hubPeers {
+		go p.Run(ctx)
 	}
 	l, err := server.Listen(*socket)
 	if err != nil {

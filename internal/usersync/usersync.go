@@ -1,26 +1,32 @@
 // Package usersync converges the user dictionaries of several devices: each
-// neoskkd sends the operations it recorded to its peers and takes theirs
-// (package userdict keeps them as a CRDT, so the order and repeats do not
-// matter).
+// neoskkd sends the operations it records to a hub and takes those of the
+// others from it, as they are recorded (package userdict keeps them as a
+// CRDT, so the order and repeats do not matter).
 //
-// The transport is HTTP with JSON, meant for a private network (a tailnet):
-// one neoskkd serves (Handler, usually a server always on), the others are
-// its peers (Peer) and both send and fetch. The places reached in each
-// record are kept as cursors (offsets in the append-only records), so each
-// operation goes over once.
+// The transport is HTTP, meant for a private network (a tailnet): one
+// neoskkd serves (Handler, a server always on), the others are its peers
+// (Peer). A peer keeps a stream of server-sent events open: the hub sends
+// what its records have after the peer's cursors, then each operation as
+// it is recorded. A peer sends its own operations by POST as it records
+// them. The places reached in each record are kept as cursors (offsets in
+// the append-only records), so after a disconnection both sides catch up
+// from where they were.
 //
-//	GET  /v1/clients                                   {"device", "clients"}
-//	GET  /v1/ops?client=C&off=N&epoch=E&skip=D&limit=L {"device", "ops", "next", "more"}
-//	POST /v1/ops?client=C  {"ops": [...]}              {"device"}
+//	GET  /v1/stream?device=D&cursor.C=OFF.EPOCH...  text/event-stream: hello, ops
+//	POST /v1/ops?client=C  {"ops": [...]}           {"device"}
 package usersync
 
 import (
 	"encoding/json"
 	"fmt"
+	"log"
 	"net"
 	"net/http"
 	"net/netip"
 	"strconv"
+	"strings"
+	"sync"
+	"time"
 
 	"github.com/gw31415/neoskkd/internal/userdict"
 )
@@ -31,15 +37,16 @@ type Stores interface {
 	Clients() []string
 }
 
-// ClientsReply answers GET /v1/clients.
-type ClientsReply struct {
+// Hello is the first event of a stream.
+type Hello struct {
 	Device  string   `json:"device"`
 	Clients []string `json:"clients"`
 }
 
-// OpsReply answers GET /v1/ops.
-type OpsReply struct {
-	Device string `json:"device"`
+// OpsEvent carries operations of a client's record, and the cursor after
+// them.
+type OpsEvent struct {
+	Client string `json:"client"`
 	userdict.Batch
 }
 
@@ -62,16 +69,58 @@ var Tailnet = []netip.Prefix{
 	netip.MustParsePrefix("::1/128"),
 }
 
-// Handler serves the sync for stores to the addresses of allow.
+// Handler serves the sync for stores to the addresses of allow. Call
+// Changed when a record grows.
 type Handler struct {
 	Stores Stores
 	Device string
 	Allow  []netip.Prefix
+
+	mu   sync.Mutex
+	subs map[*watch]bool
+}
+
+// watch is a stream waiting for records to grow.
+type watch struct {
+	mu    sync.Mutex
+	dirty map[string]bool
+	ring  chan struct{}
+}
+
+func (w *watch) mark(client string) {
+	w.mu.Lock()
+	w.dirty[client] = true
+	w.mu.Unlock()
+	select {
+	case w.ring <- struct{}{}:
+	default:
+	}
+}
+
+func (w *watch) take() []string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	var out []string
+	for c := range w.dirty {
+		out = append(out, c)
+	}
+	clear(w.dirty)
+	return out
+}
+
+// Changed tells the streams that the record of client grew.
+func (h *Handler) Changed(client string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for w := range h.subs {
+		w.mark(client)
+	}
 }
 
 const (
-	maxBody  = 32 << 20
-	maxBatch = 5000
+	maxBody   = 32 << 20
+	batch     = 2000
+	heartbeat = 25 * time.Second
 )
 
 func (h *Handler) allowed(r *http.Request) bool {
@@ -97,47 +146,122 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
-	var reply any
-	var err error
 	switch {
-	case r.URL.Path == "/v1/clients" && r.Method == http.MethodGet:
-		reply = ClientsReply{Device: h.Device, Clients: h.Stores.Clients()}
-	case r.URL.Path == "/v1/ops" && r.Method == http.MethodGet:
-		reply, err = h.ops(r)
+	case r.URL.Path == "/v1/stream" && r.Method == http.MethodGet:
+		h.stream(w, r)
 	case r.URL.Path == "/v1/ops" && r.Method == http.MethodPost:
-		reply, err = h.push(r)
+		reply, err := h.push(r)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(reply)
 	default:
 		http.NotFound(w, r)
-		return
 	}
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
-	}
-	w.Header().Set("Content-Type", "application/json")
-	enc := json.NewEncoder(w)
-	enc.SetEscapeHTML(false)
-	enc.Encode(reply)
 }
 
-func (h *Handler) ops(r *http.Request) (any, error) {
+// FormatCursor and ParseCursor write a cursor in a query: OFF.EPOCH.
+func FormatCursor(c userdict.Cursor) string { return strconv.FormatInt(c.Off, 10) + "." + c.Epoch }
+
+func ParseCursor(s string) userdict.Cursor {
+	off, epoch, _ := strings.Cut(s, ".")
+	n, _ := strconv.ParseInt(off, 10, 64)
+	return userdict.Cursor{Off: n, Epoch: epoch}
+}
+
+// stream sends the operations after the peer's cursors, then those
+// recorded, until the peer goes.
+func (h *Handler) stream(w http.ResponseWriter, r *http.Request) {
+	fl, ok := w.(http.Flusher)
+	if !ok {
+		http.Error(w, "no streaming", http.StatusInternalServerError)
+		return
+	}
 	q := r.URL.Query()
-	reply := OpsReply{Device: h.Device, Batch: userdict.Batch{Ops: []userdict.Op{}}}
-	st := h.Stores.UserStore(q.Get("client"), false)
-	if st == nil {
-		return reply, nil // nothing recorded yet
+	peer := q.Get("device")
+	cursors := map[string]userdict.Cursor{}
+	for k, v := range q {
+		if c, ok := strings.CutPrefix(k, "cursor."); ok && len(v) > 0 {
+			cursors[c] = ParseCursor(v[0])
+		}
 	}
-	off, _ := strconv.ParseInt(q.Get("off"), 10, 64)
-	limit, _ := strconv.Atoi(q.Get("limit"))
-	if limit <= 0 || limit > maxBatch {
-		limit = maxBatch
+	wt := &watch{dirty: map[string]bool{}, ring: make(chan struct{}, 1)}
+	h.mu.Lock()
+	if h.subs == nil {
+		h.subs = map[*watch]bool{}
 	}
-	b, err := st.OpsAfter(userdict.Cursor{Off: off, Epoch: q.Get("epoch")}, limit, q.Get("skip"))
-	if err != nil {
-		return nil, err
+	h.subs[wt] = true
+	h.mu.Unlock()
+	defer func() {
+		h.mu.Lock()
+		delete(h.subs, wt)
+		h.mu.Unlock()
+	}()
+
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-store")
+	send := func(event string, v any) error {
+		b, _ := json.Marshal(v)
+		if _, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event, b); err != nil {
+			return err
+		}
+		fl.Flush()
+		return nil
 	}
-	reply.Batch = b
-	return reply, nil
+	clients := h.Stores.Clients()
+	if err := send("hello", Hello{Device: h.Device, Clients: clients}); err != nil {
+		return
+	}
+	// sendOps sends what the record of client has after the cursor.
+	sendOps := func(client string) error {
+		st := h.Stores.UserStore(client, false)
+		if st == nil {
+			return nil
+		}
+		for {
+			b, err := st.OpsAfter(cursors[client], batch, peer)
+			if err != nil {
+				log.Printf("sync: %s: %v", client, err)
+				return nil
+			}
+			if b.Next == cursors[client] {
+				return nil
+			}
+			cursors[client] = b.Next
+			if err := send("ops", OpsEvent{Client: client, Batch: b}); err != nil {
+				return err
+			}
+			if !b.More {
+				return nil
+			}
+		}
+	}
+	for _, c := range clients {
+		if sendOps(c) != nil {
+			return
+		}
+	}
+	beat := time.NewTicker(heartbeat)
+	defer beat.Stop()
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-beat.C:
+			if _, err := fmt.Fprint(w, ": beat\n\n"); err != nil {
+				return
+			}
+			fl.Flush()
+		case <-wt.ring:
+			for _, c := range wt.take() {
+				if sendOps(c) != nil {
+					return
+				}
+			}
+		}
+	}
 }
 
 func (h *Handler) push(r *http.Request) (any, error) {
@@ -146,9 +270,10 @@ func (h *Handler) push(r *http.Request) (any, error) {
 		return nil, err
 	}
 	if len(req.Ops) > 0 {
-		st := h.Stores.UserStore(r.URL.Query().Get("client"), true)
+		client := r.URL.Query().Get("client")
+		st := h.Stores.UserStore(client, true)
 		if st == nil {
-			return nil, fmt.Errorf("no user dictionary %q", r.URL.Query().Get("client"))
+			return nil, fmt.Errorf("no user dictionary %q", client)
 		}
 		if err := st.Apply(req.Ops); err != nil {
 			return nil, err

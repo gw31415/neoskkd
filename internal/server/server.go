@@ -36,9 +36,9 @@ type Engine struct {
 	// StateDir keeps the operations of the user dictionaries
 	// (userdict-<client>.jsonl) and the name of this device ("device").
 	StateDir string
-	// Changed, if set, is called when a user dictionary records
-	// operations of this device (for the sync).
-	Changed func()
+	// Changed, if set, is called when the user dictionary of client
+	// records operations: own, of this device (for the sync).
+	Changed func(client string, own bool)
 	userMu  sync.Mutex
 	// Verbose logs every lookup (with the text before it).
 	Verbose bool
@@ -104,7 +104,11 @@ func (e *Engine) UserOptions(name string) userdict.Options {
 	return userdict.Options{
 		Log:        filepath.Join(e.StateDir, "userdict-"+name+".jsonl"),
 		DeviceFile: filepath.Join(e.StateDir, "device"),
-		Changed:    e.Changed,
+		Changed: func(own bool) {
+			if e.Changed != nil {
+				e.Changed(name, own)
+			}
+		},
 	}
 }
 

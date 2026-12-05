@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/gw31415/neoskkd/internal/server"
 	"github.com/gw31415/neoskkd/internal/userdict"
@@ -51,76 +52,105 @@ func learn(t *testing.T, e *server.Engine, client, midashi, word string) {
 	}
 }
 
-func TestConverge(t *testing.T) {
-	hub, a, b := engine(t), engine(t), engine(t)
-	srv := httptest.NewServer(&Handler{Stores: hub, Device: device(t, hub), Allow: Tailnet})
-	defer srv.Close()
-	peer := func(e *server.Engine) *Peer {
-		return &Peer{URL: srv.URL, Stores: e, Device: device(t, e), State: StateFile(e.StateDir, srv.URL)}
-	}
-	pa, pb := peer(a), peer(b)
-	ctx := context.Background()
-	sync := func() {
-		t.Helper()
-		for _, p := range []*Peer{pa, pb, pa} {
-			if err := p.Sync(ctx); err != nil {
-				t.Fatal(err)
-			}
+// hub serves an engine; Changed rings its streams.
+func hub(t *testing.T) (*server.Engine, *httptest.Server) {
+	e := engine(t)
+	h := &Handler{Stores: e, Device: device(t, e), Allow: Tailnet}
+	e.Changed = func(c string, own bool) { h.Changed(c) }
+	srv := httptest.NewServer(h)
+	t.Cleanup(srv.Close)
+	return e, srv
+}
+
+// peer runs a peer of the hub at url, until the test ends.
+func peer(t *testing.T, url string) *server.Engine {
+	e := engine(t)
+	p := &Peer{URL: url, Stores: e, Device: device(t, e), State: StateFile(e.StateDir, "http://hub")}
+	e.Changed = func(c string, own bool) {
+		if own {
+			p.Changed(c)
 		}
 	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	t.Cleanup(func() { cancel(); <-done })
+	go func() { p.Run(ctx); close(done) }()
+	return e
+}
 
-	learn(t, hub, "goda", "かんじ", "漢字")
-	learn(t, a, "goda", "こうえん", "講演")
-	learn(t, a, "goda", "こうえん", "講演")
+// until waits for f to hold.
+func until(t *testing.T, what string, f func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		if f() {
+			return
+		}
+	}
+	t.Fatalf("not %s", what)
+}
+
+func TestConverge(t *testing.T) {
+	h, srv := hub(t)
+	learn(t, h, "goda", "かんじ", "漢字")
+	pa := peer(t, srv.URL)
+	learn(t, pa, "goda", "こうえん", "講演")
+	b := peer(t, srv.URL)
 	learn(t, b, "goda", "こうえん", "公演")
 	learn(t, b, "amacskk", "きしゃ", "記者")
-	sync()
-	want := view(hub, "goda")
-	if want == "" || view(a, "goda") != want || view(b, "goda") != want {
-		t.Fatalf("goda differs:\nhub %s\na %s\nb %s", want, view(a, "goda"), view(b, "goda"))
-	}
-	if v := view(a, "amacskk"); v != "きしゃ: 記者×1\n" || view(hub, "amacskk") != v {
-		t.Fatalf("amacskk: a %q hub %q", v, view(hub, "amacskk"))
-	}
-	t.Log(want)
 
-	// A deletion on one device reaches the others; syncing again changes
-	// nothing.
+	same := func() bool {
+		w := view(h, "goda")
+		return w != "" && view(pa, "goda") == w && view(b, "goda") == w &&
+			view(pa, "amacskk") == "きしゃ: 記者×1\n" && view(h, "amacskk") == view(pa, "amacskk")
+	}
+	until(t, "converged", same)
+	t.Log(view(h, "goda"))
+
+	// A deletion on one peer reaches the other at once.
 	if ok, err := b.UserStore("goda", false).Purge(false, "こうえん", "講演"); !ok || err != nil {
 		t.Fatal(ok, err)
 	}
-	sync()
-	sync()
-	want = view(b, "goda")
-	if view(a, "goda") != want || view(hub, "goda") != want {
-		t.Fatalf("after the deletion:\nhub %s\na %s\nb %s", view(hub, "goda"), view(a, "goda"), want)
-	}
-	ops, _ := a.UserStore("goda", false).Ops(0)
-	if len(ops) != 5 { // 4 confirmations, 1 deletion: each once
-		t.Fatalf("a has %d operations, not 5", len(ops))
+	until(t, "deleted on the other peer", func() bool {
+		return same() && view(pa, "goda") == view(b, "goda") && view(pa, "goda") == "かんじ: 漢字×1\nこうえん: 公演×1\n"
+	})
+	time.Sleep(100 * time.Millisecond)
+	ops, _ := pa.UserStore("goda", false).Ops(0)
+	if len(ops) != 4 { // 漢字, 講演, 公演, the deletion: each once
+		t.Fatalf("a has %d operations, not 4: %v", len(ops), ops)
 	}
 }
 
-// A hub made again (its state lost) gets everything again.
-func TestHubAgain(t *testing.T) {
+// A peer catches up after the hub comes back, and a hub made again gets
+// everything again.
+func TestReconnect(t *testing.T) {
 	a := engine(t)
 	learn(t, a, "goda", "かんじ", "漢字")
-	sync := func(hub *server.Engine) {
+	h1, srv1 := hub(t)
+	p := &Peer{URL: srv1.URL, Stores: a, Device: device(t, a), State: StateFile(a.StateDir, "http://hub")}
+	p.init()
+	p.load()
+	run := func(url string) {
 		t.Helper()
-		srv := httptest.NewServer(&Handler{Stores: hub, Device: device(t, hub), Allow: Tailnet})
-		defer srv.Close()
-		// The same URL for both hubs: the cursors are kept by URL.
-		p := &Peer{URL: srv.URL, Stores: a, Device: device(t, a), State: StateFile(a.StateDir, "http://hub")}
-		if err := p.Sync(context.Background()); err != nil {
-			t.Fatal(err)
+		p.URL = url
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		ready := make(chan struct{})
+		go p.session(ctx, ready)
+		select {
+		case <-ready:
+		case <-time.After(5 * time.Second):
+			t.Fatal("no hello")
 		}
 	}
-	h1, h2 := engine(t), engine(t)
-	sync(h1)
-	sync(h2)
-	if v := view(h2, "goda"); v != "かんじ: 漢字×1\n" {
-		t.Fatalf("the new hub has %q", v)
-	}
+	run(srv1.URL)
+	until(t, "sent", func() bool { return view(h1, "goda") == "かんじ: 漢字×1\n" })
+	learn(t, h1, "goda", "こうえん", "講演") // while a is away
+	run(srv1.URL)
+	until(t, "caught up", func() bool { return view(a, "goda") == view(h1, "goda") })
+
+	h2, srv2 := hub(t)
+	run(srv2.URL)
+	until(t, "sent again", func() bool { return view(h2, "goda") == view(a, "goda") })
 }
 
 func TestForbidden(t *testing.T) {
@@ -128,7 +158,9 @@ func TestForbidden(t *testing.T) {
 	srv := httptest.NewServer(h)
 	defer srv.Close()
 	p := &Peer{URL: srv.URL, Stores: engine(t)}
-	if err := p.Sync(context.Background()); err == nil {
+	p.init()
+	p.load()
+	if err := p.session(context.Background(), nil); err == nil {
 		t.Fatal("synced with an address not allowed")
 	}
 }

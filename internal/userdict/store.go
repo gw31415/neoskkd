@@ -38,9 +38,10 @@ type Options struct {
 	// DeviceFile when empty.
 	Device     string
 	DeviceFile string
-	// Changed, if set, is called (without blocking) after this device
-	// records operations of its own: for the sync to send them soon.
-	Changed func()
+	// Changed, if set, is called (without blocking) after operations are
+	// recorded: own, this device's (Learn, Purge, the client's file), or
+	// not (Apply). For the sync to send them at once.
+	Changed func(own bool)
 }
 
 // Store is a user dictionary kept as operations: it takes what the client
@@ -207,7 +208,7 @@ func (s *Store) Sync() error {
 		if err := s.record(ops); err != nil {
 			return err
 		}
-		s.changed(len(ops))
+		s.changed(len(ops), true)
 	}
 	s.entries = s.st.entries()
 	if b == nil || next.same(&view{}) {
@@ -281,14 +282,14 @@ func (s *Store) applyOwn(ops []Op) error {
 	if err := s.record(ops); err != nil {
 		return err
 	}
-	s.changed(len(ops))
+	s.changed(len(ops), true)
 	s.entries = s.st.entries()
 	return nil
 }
 
-func (s *Store) changed(n int) {
+func (s *Store) changed(n int, own bool) {
 	if n > 0 && s.opt.Changed != nil {
-		s.opt.Changed()
+		s.opt.Changed(own)
 	}
 }
 
@@ -329,6 +330,7 @@ func (s *Store) Apply(ops []Op) error {
 	if err := s.record(kept); err != nil {
 		return err
 	}
+	s.changed(len(kept), false)
 	s.entries = s.st.entries()
 	return nil
 }

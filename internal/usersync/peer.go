@@ -1,9 +1,11 @@
 package usersync
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -12,72 +14,103 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gw31415/neoskkd/internal/userdict"
 )
 
-// Peer sends this device's operations to a neoskkd serving the sync, and
-// takes the operations it has.
+// Peer keeps this device's user dictionaries in sync with a hub: it sends
+// its operations as it records them, and takes the hub's as they come.
 type Peer struct {
-	// URL of the peer ("http://oci:1179").
+	// URL of the hub ("http://oci:1179").
 	URL    string
 	Stores Stores
-	// Device is this device's name: its operations are not fetched back.
+	// Device is this device's name: its operations are not sent back.
 	Device string
 	// State is the file of the cursors.
 	State string
-	// Every is the time between two syncs; Kick syncs sooner.
-	Every time.Duration
-	Kick  <-chan struct{}
 	HTTP  *http.Client
 
+	mu      sync.Mutex
+	dirty   map[string]bool
+	ring    chan struct{}
 	cursors map[string]*cursors
 	lastErr string
 }
 
 // cursors of a client: how far it sent this device's record, and how far
-// it fetched the peer's.
+// it took the hub's.
 type cursors struct {
-	// Remote is the peer's device name: another (its state made again)
+	// Remote is the hub's device name: another (its state made again)
 	// starts both over.
 	Remote  string          `json:"remote,omitempty"`
 	Sent    userdict.Cursor `json:"sent"`
 	Fetched userdict.Cursor `json:"fetched"`
 }
 
-// batch is the most operations a request carries.
-const batch = 2000
+// Changed tells the peer that this device recorded operations of client.
+func (p *Peer) Changed(client string) {
+	p.init()
+	p.mu.Lock()
+	p.dirty[client] = true
+	p.mu.Unlock()
+	select {
+	case p.ring <- struct{}{}:
+	default:
+	}
+}
 
-// Run syncs at once, then every p.Every and soon after a kick, until ctx
-// is done.
+func (p *Peer) init() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.ring == nil {
+		p.ring = make(chan struct{}, 1)
+		p.dirty = map[string]bool{}
+	}
+}
+
+func (p *Peer) takeDirty() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var out []string
+	for c := range p.dirty {
+		out = append(out, c)
+	}
+	clear(p.dirty)
+	return out
+}
+
+// Run keeps a stream with the hub until ctx is done, connecting again
+// after a pause when it breaks.
 func (p *Peer) Run(ctx context.Context) {
+	p.init()
 	p.load()
-	p.lastErr = "not yet" // log the first result
-	t := time.NewTicker(p.Every)
-	defer t.Stop()
-	for {
-		p.report(p.Sync(ctx))
+	p.lastErr = "not yet"
+	wait := time.Second
+	for ctx.Err() == nil {
+		t0 := time.Now()
+		err := p.session(ctx, nil)
+		if ctx.Err() != nil {
+			return
+		}
+		p.report(err)
+		if time.Since(t0) > time.Minute {
+			wait = time.Second
+		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-t.C:
-		case <-p.Kick:
-			// Gather what is confirmed in a row.
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(time.Second):
-			}
+		case <-time.After(wait):
 		}
+		wait = min(wait*2, time.Minute)
 	}
 }
 
 // report logs an error once, and the recovery.
 func (p *Peer) report(err error) {
-	msg := ""
+	msg := "ok"
 	if err != nil {
 		msg = err.Error()
 	}
@@ -87,127 +120,226 @@ func (p *Peer) report(err error) {
 	if err != nil {
 		log.Printf("sync %s: %v", p.URL, err)
 	} else {
-		log.Printf("sync %s: ok", p.URL)
+		log.Printf("sync %s: connected", p.URL)
 	}
 	p.lastErr = msg
 }
 
-// Sync sends and fetches the operations of every client, here or there.
-func (p *Peer) Sync(ctx context.Context) error {
-	if p.cursors == nil {
-		p.load()
-	}
-	var cr ClientsReply
-	if err := p.do(ctx, http.MethodGet, "/v1/clients", nil, nil, &cr); err != nil {
-		return err
-	}
-	clients := slices.Clone(p.Stores.Clients())
-	for _, c := range cr.Clients {
-		if !slices.Contains(clients, c) {
-			clients = append(clients, c)
-		}
-	}
-	slices.Sort(clients)
-	for _, c := range clients {
-		if err := p.syncClient(ctx, c, cr.Device); err != nil {
-			return fmt.Errorf("%s: %w", c, err)
-		}
-	}
-	return nil
+// event is one of the stream.
+type event struct {
+	name string
+	data []byte
 }
 
-func (p *Peer) syncClient(ctx context.Context, client, remote string) error {
-	cur := p.cursors[client]
-	if cur == nil {
-		cur = &cursors{}
-		p.cursors[client] = cur
-	}
-	if cur.Remote != remote {
-		*cur = cursors{Remote: remote}
-		p.save()
-	}
-	q := url.Values{"client": {client}}
-	// Send.
-	if st := p.Stores.UserStore(client, false); st != nil {
-		for {
-			b, err := st.OpsAfter(cur.Sent, batch, remote)
-			if err != nil {
-				return err
-			}
-			if len(b.Ops) > 0 {
-				if err := p.do(ctx, http.MethodPost, "/v1/ops", q, PushRequest{Ops: b.Ops}, &PushReply{}); err != nil {
-					return err
-				}
-			}
-			if b.Next != cur.Sent {
-				cur.Sent = b.Next
-				p.save()
-			}
-			if !b.More {
-				break
-			}
-		}
-	}
-	// Fetch.
-	for {
-		fq := url.Values{"client": {client}, "off": {strconv.FormatInt(cur.Fetched.Off, 10)},
-			"epoch": {cur.Fetched.Epoch}, "skip": {p.Device}, "limit": {strconv.Itoa(batch)}}
-		var r OpsReply
-		if err := p.do(ctx, http.MethodGet, "/v1/ops", fq, nil, &r); err != nil {
-			return err
-		}
-		if len(r.Ops) > 0 {
-			st := p.Stores.UserStore(client, true)
-			if st == nil {
-				return fmt.Errorf("cannot open the user dictionary")
-			}
-			if err := st.Apply(r.Ops); err != nil {
-				return err
-			}
-		}
-		if r.Next != cur.Fetched {
-			cur.Fetched = r.Next
-			p.save()
-		}
-		if !r.More {
-			return nil
-		}
-	}
-}
+// idle is how long a stream may say nothing (the hub beats more often).
+const idle = 3 * heartbeat
 
-func (p *Peer) do(ctx context.Context, method, path string, q url.Values, body, out any) error {
-	u := strings.TrimSuffix(p.URL, "/") + path
-	if len(q) > 0 {
-		u += "?" + q.Encode()
-	}
-	var rd io.Reader
-	if body != nil {
-		b, err := json.Marshal(body)
-		if err != nil {
-			return err
+// session streams until it breaks. ready, if set, is closed when the
+// peer caught up (for tests).
+func (p *Peer) session(ctx context.Context, ready chan<- struct{}) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	q := url.Values{"device": {p.Device}}
+	for c, cur := range p.cursors {
+		if cur.Fetched.Epoch != "" {
+			q.Set("cursor."+c, FormatCursor(cur.Fetched))
 		}
-		rd = bytes.NewReader(b)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, u, rd)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.base()+"/v1/stream?"+q.Encode(), nil)
 	if err != nil {
 		return err
 	}
-	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	if p.HTTP == nil {
-		p.HTTP = &http.Client{Timeout: 30 * time.Second}
-	}
-	resp, err := p.HTTP.Do(req)
+	req.Header.Set("Accept", "text/event-stream")
+	resp, err := (&http.Client{Transport: p.client().Transport}).Do(req) // no timeout: it streams
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return fmt.Errorf("%s %s: %s: %s", method, path, resp.Status, bytes.TrimSpace(b))
+		return fmt.Errorf("stream: %s: %s", resp.Status, bytes.TrimSpace(b))
 	}
-	return json.NewDecoder(resp.Body).Decode(out)
+
+	events := make(chan event)
+	readErr := make(chan error, 1)
+	alive := make(chan struct{}, 1)
+	go func() { readErr <- readEvents(resp.Body, events, alive) }()
+	timer := time.NewTimer(idle)
+	defer timer.Stop()
+
+	var remote string
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case err := <-readErr:
+			if err == nil {
+				err = io.ErrUnexpectedEOF
+			}
+			return fmt.Errorf("stream: %w", err)
+		case <-timer.C:
+			return errors.New("stream: the hub says nothing")
+		case <-alive:
+			timer.Reset(idle)
+		case ev := <-events:
+			timer.Reset(idle)
+			switch ev.name {
+			case "hello":
+				var h Hello
+				if err := json.Unmarshal(ev.data, &h); err != nil {
+					return err
+				}
+				remote = h.Device
+				clients := slices.Clone(p.Stores.Clients())
+				for _, c := range h.Clients {
+					if !slices.Contains(clients, c) {
+						clients = append(clients, c)
+					}
+				}
+				for _, c := range clients {
+					if err := p.send(ctx, c, remote); err != nil {
+						return err
+					}
+				}
+				p.report(nil)
+				if ready != nil {
+					close(ready)
+					ready = nil
+				}
+			case "ops":
+				var oe OpsEvent
+				if err := json.Unmarshal(ev.data, &oe); err != nil {
+					return err
+				}
+				cur := p.cursor(oe.Client, remote)
+				if len(oe.Ops) > 0 {
+					st := p.Stores.UserStore(oe.Client, true)
+					if st == nil {
+						return fmt.Errorf("%s: cannot open the user dictionary", oe.Client)
+					}
+					if err := st.Apply(oe.Ops); err != nil {
+						return err
+					}
+				}
+				cur.Fetched = oe.Next
+				p.save()
+			}
+		case <-p.ring:
+			if remote == "" {
+				continue // sent at the hello
+			}
+			for _, c := range p.takeDirty() {
+				if err := p.send(ctx, c, remote); err != nil {
+					p.Changed(c) // again after connecting
+					return err
+				}
+			}
+		}
+	}
+}
+
+// readEvents reads server-sent events until the stream ends. A comment
+// (the heartbeat) rings alive.
+func readEvents(r io.Reader, out chan<- event, alive chan<- struct{}) error {
+	sc := bufio.NewScanner(r)
+	sc.Buffer(nil, maxBody)
+	var ev event
+	for sc.Scan() {
+		line := sc.Text()
+		switch {
+		case line == "":
+			if ev.name != "" || ev.data != nil {
+				out <- ev
+			}
+			ev = event{}
+		case strings.HasPrefix(line, ":"):
+			select {
+			case alive <- struct{}{}:
+			default:
+			}
+		case strings.HasPrefix(line, "event:"):
+			ev.name = strings.TrimSpace(line[len("event:"):])
+		case strings.HasPrefix(line, "data:"):
+			if ev.data != nil {
+				ev.data = append(ev.data, '\n')
+			}
+			ev.data = append(ev.data, strings.TrimPrefix(line[len("data:"):], " ")...)
+		}
+	}
+	return sc.Err()
+}
+
+// cursor is that of client, started over if the hub is another.
+func (p *Peer) cursor(client, remote string) *cursors {
+	cur := p.cursors[client]
+	if cur == nil {
+		cur = &cursors{Remote: remote}
+		p.cursors[client] = cur
+	}
+	if cur.Remote != remote {
+		*cur = cursors{Remote: remote}
+		p.save()
+	}
+	return cur
+}
+
+// send posts the operations of client's record after its cursor.
+func (p *Peer) send(ctx context.Context, client, remote string) error {
+	st := p.Stores.UserStore(client, false)
+	if st == nil {
+		return nil
+	}
+	cur := p.cursor(client, remote)
+	for {
+		b, err := st.OpsAfter(cur.Sent, batch, remote)
+		if err != nil {
+			return err
+		}
+		if len(b.Ops) > 0 {
+			if err := p.post(ctx, client, b.Ops); err != nil {
+				return err
+			}
+		}
+		if b.Next != cur.Sent {
+			cur.Sent = b.Next
+			p.save()
+		}
+		if !b.More {
+			return nil
+		}
+	}
+}
+
+func (p *Peer) base() string { return strings.TrimSuffix(p.URL, "/") }
+
+func (p *Peer) client() *http.Client {
+	if p.HTTP == nil {
+		p.HTTP = &http.Client{Timeout: 30 * time.Second}
+	}
+	return p.HTTP
+}
+
+func (p *Peer) post(ctx context.Context, client string, ops []userdict.Op) error {
+	body, err := json.Marshal(PushRequest{Ops: ops})
+	if err != nil {
+		return err
+	}
+	u := p.base() + "/v1/ops?" + url.Values{"client": {client}}.Encode()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := p.client().Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return fmt.Errorf("send %s: %s: %s", client, resp.Status, bytes.TrimSpace(b))
+	}
+	return nil
 }
 
 func (p *Peer) load() {
@@ -223,11 +355,10 @@ func (p *Peer) save() {
 	}
 	b, _ := json.MarshalIndent(p.cursors, "", "  ")
 	tmp := p.State + ".tmp"
-	if err := os.MkdirAll(filepath.Dir(p.State), 0o700); err != nil {
-		log.Printf("sync %s: %v", p.URL, err)
-		return
+	err := os.MkdirAll(filepath.Dir(p.State), 0o700)
+	if err == nil {
+		err = os.WriteFile(tmp, b, 0o600)
 	}
-	err := os.WriteFile(tmp, b, 0o600)
 	if err == nil {
 		err = os.Rename(tmp, p.State)
 	}
@@ -236,13 +367,13 @@ func (p *Peer) save() {
 	}
 }
 
-// StateFile is the file of the cursors of the peer url in dir.
-func StateFile(dir, peerURL string) string {
+// StateFile is the file of the cursors of the hub at url in dir.
+func StateFile(dir, hubURL string) string {
 	name := strings.Map(func(r rune) rune {
 		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '.' {
 			return r
 		}
 		return '_'
-	}, strings.TrimPrefix(strings.TrimPrefix(peerURL, "http://"), "https://"))
+	}, strings.TrimPrefix(strings.TrimPrefix(hubURL, "http://"), "https://"))
 	return filepath.Join(dir, "sync-"+name+".json")
 }

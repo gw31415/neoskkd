@@ -47,9 +47,9 @@ type Scorer interface {
 type Params struct {
 	TopK  int     // candidates scored (12)
 	WRank float64 // weight of the order of the dictionaries (1.0)
-	WUser float64 // weight of the confirmations (2.0)
+	WUser float64 // weight of the confirmations (1.5)
 	// HalfLife is how many confirmations of other words halve the bonus
-	// of one (3000).
+	// of one (1000).
 	HalfLife int
 	Margin   float64 // the first is sure when its score exceeds the second's by this (2.0)
 	MaxLeft  int     // characters of the sentence used (40)
@@ -72,10 +72,10 @@ func New(s Scorer, p Params) *Ranker {
 		p.WRank = 1.0
 	}
 	if p.WUser == 0 {
-		p.WUser = 2.0
+		p.WUser = 1.5
 	}
 	if p.HalfLife <= 0 {
-		p.HalfLife = 3000
+		p.HalfLife = 1000
 	}
 	if p.Margin == 0 {
 		p.Margin = 2.0

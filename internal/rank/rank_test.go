@@ -102,8 +102,8 @@ func TestCurrentSentence(t *testing.T) {
 func TestMerge(t *testing.T) {
 	w := func(s string) jisyo.Candidate { return jisyo.Candidate{Word: s, Kind: jisyo.Word} }
 	user := []userdict.Learned{
-		{Candidate: w("公演"), Count: 1},
-		{Candidate: w("孔園"), Count: 1, Since: 6000},
+		{Candidate: w("公演"), Count: 2},
+		{Candidate: w("孔園"), Count: 1, Since: 2000},
 		{Candidate: w("好園"), Count: 1},
 	}
 	m := Merge(user, []jisyo.Candidate{w("公園"), w("講演"), w("公演"), w("孔園")})
@@ -111,8 +111,8 @@ func TestMerge(t *testing.T) {
 		t.Fatalf("%+v", m)
 	}
 	// Without the model: by the priors. 好園, only in the user dictionary
-	// (registered), first; 公演 confirmed now goes up past 公園
-	// (2·log 2 − log 3 > 0); 孔園, two half-lives of use ago, does not pass 講演.
+	// (registered), first; 公演 confirmed twice now goes up past 公園
+	// (1.5·log 3 − log 3 > 0); 孔園, two half-lives of use ago, does not pass 講演.
 	r := New(nil, Params{})
 	res, _ := r.Rank(Query{Reading: "こうえん", Before: "教授の"}, m)
 	var got []string

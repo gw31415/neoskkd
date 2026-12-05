@@ -35,7 +35,7 @@ func (f fake) Score(_, _ string, vs [][]rank.Variant) ([]float64, time.Duration,
 func engine(t *testing.T) *Engine {
 	dir := t.TempDir()
 	dict := filepath.Join(dir, "jisyo")
-	os.WriteFile(dict, []byte("きk /聞/聴/効/[く/効/]/\nこうえん /公園/講演;lecture/公演/a\\b/(concat \"a\\057b\")/\n#かい /第#1回/\n"), 0o644)
+	os.WriteFile(dict, []byte("きk /聞/聴/効/[く/効/]/\nこうえん /公園/公演/講演;lecture/a\\b/(concat \"a\\057b\")/\n#かい /第#1回/\n"), 0o644)
 	user := filepath.Join(dir, "user")
 	os.WriteFile(user, []byte("こうえん /公演/\n"), 0o644)
 	d, err := jisyo.Open(dict, "")
@@ -169,14 +169,17 @@ func TestLearn(t *testing.T) {
 	if r := e.Handle(protocol.Request{Op: "user_list", Client: "macskk"}); r.Error != "" || len(r.Entries) != 0 {
 		t.Errorf("%+v", r)
 	}
-	ask(protocol.Request{Op: "learn", Type: "nasi", Word: "こうえん", Client: "macskk", Candidate: &protocol.Candidate{Text: "講演", Annotation: "lecture"}})
+	// The third of the dictionary comes first after two confirmations (1.5·log 3 > log 3).
+	for range 2 {
+		ask(protocol.Request{Op: "learn", Type: "nasi", Word: "こうえん", Client: "macskk", Candidate: &protocol.Candidate{Text: "講演", Annotation: "lecture"}})
+	}
 	if got := order("macskk"); !strings.HasPrefix(got, "講演 公園") {
 		t.Errorf("learned: %s", got)
 	}
 	ask(protocol.Request{Op: "register", Type: "nasi", Word: "こうえん", Client: "macskk", Candidate: &protocol.Candidate{Text: "好園"}})
 	ask(protocol.Request{Op: "learn", Type: "ari", Word: "きk", Okuri: "く", Client: "macskk", Candidate: &protocol.Candidate{Text: "聞"}})
 	r := ask(protocol.Request{Op: "user_list", Client: "macskk"})
-	if len(r.Entries) != 2 || r.Entries[0].Word != "きk" || r.Entries[0].Type != "ari" || r.Entries[1].Candidates[0].Text != "好園" || r.Entries[1].Candidates[1].Count != 1 {
+	if len(r.Entries) != 2 || r.Entries[0].Word != "きk" || r.Entries[0].Type != "ari" || r.Entries[1].Candidates[0].Text != "好園" || r.Entries[1].Candidates[1].Count != 2 {
 		t.Errorf("%+v", r.Entries)
 	}
 	if e.User["macskk"] == nil {
@@ -210,7 +213,7 @@ func TestNoUserAndReverse(t *testing.T) {
 	defer e.Close()
 	// no_user: the dictionaries only, in their order (a private mode).
 	r := e.Handle(protocol.Request{Op: "lookup", Type: "nasi", Word: "こうえん", NoUser: true})
-	if len(r.Candidates) != 5 || r.Candidates[0].Text != "公園" || r.Candidates[2].Text != "公演" || r.Candidates[2].From != "dict" {
+	if len(r.Candidates) != 5 || r.Candidates[0].Text != "公園" || r.Candidates[1].Text != "公演" || r.Candidates[1].From != "dict" {
 		t.Errorf("lookup: %+v", r.Candidates)
 	}
 	e.Handle(protocol.Request{Op: "register", Word: "こうえんかい", Client: "macskk", Candidate: &protocol.Candidate{Text: "講演会"}})

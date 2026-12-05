@@ -58,6 +58,18 @@ func TestCompactKeepsScores(t *testing.T) {
 	if lines(t, log) >= before {
 		t.Fatal("not smaller")
 	}
+	// No more lines than the folds of the candidates confirmed or
+	// deleted before the horizon, and the operations after it.
+	folded, after := 0, 0
+	for _, c := range s.st.cells {
+		if c.fold != (Fold{}) {
+			folded++
+		}
+		after += len(c.confirms)
+	}
+	if n := lines(t, log); n > 1+folded+after+len(s.st.cells) {
+		t.Fatalf("%d lines for %d folds and %d after", n, folded, after)
+	}
 	// The rest, then again: as if never compacted.
 	if err := s.Apply(ops[half:]); err != nil {
 		t.Fatal(err)
@@ -145,5 +157,28 @@ func TestHorizonWaitsForDevices(t *testing.T) {
 	forget = 100
 	if h := s.st.horizonNow(); h.cmp(Stamp{50, "mac"}) <= 0 {
 		t.Fatalf("horizon %v held back by a device gone", h)
+	}
+}
+
+// A record with many lines no longer needed (the folds of a peer taken
+// after its own operations) is written again, though the horizon stays.
+func TestCompactWaste(t *testing.T) {
+	small(t)
+	ops := history()
+	hub := storeAt(t, filepath.Join(t.TempDir(), "hub.jsonl"), "oci")
+	hub.Apply(ops)
+	hub.Compact(false)
+	rec, _ := hub.Ops(0)
+	log := filepath.Join(t.TempDir(), "p.jsonl")
+	p := storeAt(t, log, "mac")
+	p.Apply(ops)
+	p.Apply(rec)
+	before := lines(t, log)
+	minFold = 50
+	if ok, err := p.Compact(false); !ok || err != nil {
+		t.Fatal("not written again", err)
+	}
+	if n := lines(t, log); n >= before || !reflect.DeepEqual(p.entries, build(ops)) {
+		t.Fatalf("%d lines → %d", before, n)
 	}
 }

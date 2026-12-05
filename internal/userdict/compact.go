@@ -100,9 +100,11 @@ func (s *state) folds(h Stamp) (map[cellKey]Fold, int) {
 				f.N++
 			}
 		}
-		if f.Last == c.fold.Last {
+		switch {
+		case f.Last == (Stamp{}): // no confirmation folded
+		case f.Last == c.fold.Last:
 			f.After = c.fold.After + len(all)
-		} else {
+		default:
 			i, found := slices.BinarySearchFunc(all, f.Last, Stamp.cmp)
 			if found {
 				i++
@@ -127,10 +129,24 @@ func (s *Store) Compact(force bool) (bool, error) {
 func (s *Store) compact(force bool) (bool, error) {
 	h := s.st.horizonNow()
 	if h.cmp(s.st.horizon) <= 0 {
-		return false, nil
+		h = s.st.horizon // only the lines no longer needed, if many
 	}
 	folds, n := s.st.folds(h)
-	if n == 0 || n < minFold && !force {
+	// The lines the record needs: the horizon, the folds, the operations
+	// after it.
+	need := 1 + len(folds)
+	for _, c := range s.st.cells {
+		for st := range c.confirms {
+			if st.cmp(h) > 0 {
+				need++
+			}
+		}
+		if c.deleted.cmp(h) > 0 {
+			need++
+		}
+	}
+	waste := s.lines - need
+	if !force && n < minFold && waste < minFold || n == 0 && waste <= 0 {
 		return false, nil
 	}
 	var b bytes.Buffer
@@ -220,6 +236,7 @@ func (s *Store) compact(force bool) (bool, error) {
 	}
 	// The state read again from the record written.
 	s.st = newState()
+	s.lines = 0
 	if err := s.readLog(); err != nil {
 		return false, err
 	}

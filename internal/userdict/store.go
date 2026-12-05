@@ -55,8 +55,9 @@ type Store struct {
 	seen    string // the hash of the file as last read or written
 	entries map[string]*Entry
 	logf    *os.File
-	// recorded counts the operations since compaction was looked at.
-	recorded int
+	// recorded counts the operations since compaction was looked at;
+	// lines those of the record.
+	recorded, lines int
 }
 
 // DefaultStateDir is ~/.local/state/neoskkd.
@@ -142,6 +143,7 @@ func (s *Store) readLog() error {
 		}
 		s.st.apply(op)
 		s.clock = max(s.clock, op.T)
+		s.lines++
 	}
 	return sc.Err()
 }
@@ -165,6 +167,7 @@ func (s *Store) record(ops []Op) error {
 	if err := s.logf.Sync(); err != nil {
 		return err
 	}
+	s.lines += len(ops)
 	if s.recorded += len(ops); s.recorded >= checkGap {
 		s.recorded = 0
 		if _, err := s.compact(false); err != nil {

@@ -3,16 +3,20 @@
 // The state is a CRDT (last writer wins for each candidate), so records of
 // several devices merged in any order give the same dictionary.
 //
-// The client keeps writing its own file (goda-skk's ~/.skk/user-jisyo.utf8):
-// each time it rewrites it, the difference becomes operations (diff.go),
-// and the file the state makes is written back when it differs (operations
-// of another device, or a write of the client that lost one of ours).
+// The client (goda-skk) keeps writing its own file (~/.skk/user-jisyo.utf8)
+// as it learns: each time it rewrites it, the difference becomes operations
+// (diff.go), and the file is replaced at once with an empty dictionary.
+// The client so has no candidates of its own to put first: the candidates
+// learned are scored with the others (package rank).
 package userdict
 
 import (
 	"cmp"
 	"slices"
 	"strings"
+	"time"
+
+	"github.com/gw31415/neoskkd/internal/jisyo"
 )
 
 // Kinds of an operation.
@@ -53,11 +57,24 @@ type cellKey struct {
 }
 
 type cell struct {
-	raw              string
-	confirm, deleted Stamp
+	raw      string
+	confirms map[Stamp]bool // every confirmation: the count is theirs
+	last     Stamp          // the latest confirmation
+	deleted  Stamp
 }
 
-func (c *cell) live() bool { return c.confirm.cmp(c.deleted) > 0 }
+func (c *cell) live() bool { return c.last.cmp(c.deleted) > 0 }
+
+// count is the confirmations after the latest deletion.
+func (c *cell) count() int {
+	n := 0
+	for s := range c.confirms {
+		if s.cmp(c.deleted) > 0 {
+			n++
+		}
+	}
+	return n
+}
 
 // state is the dictionary the operations make.
 type state struct {
@@ -66,21 +83,25 @@ type state struct {
 
 func newState() *state { return &state{cells: map[cellKey]*cell{}} }
 
-// apply merges op: the later confirmation and the later deletion of each
-// candidate are kept. It reports whether the state changed.
+// apply merges op: a confirmation once (by its stamp), the later deletion
+// of each candidate. It reports whether the state changed.
 func (s *state) apply(op Op) bool {
 	k := cellKey{op.Ari, op.Midashi, op.Block, op.Word}
 	c := s.cells[k]
 	if c == nil {
-		c = &cell{}
+		c = &cell{confirms: map[Stamp]bool{}}
 		s.cells[k] = c
 	}
 	switch op.Kind {
 	case Confirm:
-		if op.Stamp.cmp(c.confirm) > 0 {
-			c.confirm, c.raw = op.Stamp, op.Raw
-			return true
+		if c.confirms[op.Stamp] {
+			return false
 		}
+		c.confirms[op.Stamp] = true
+		if op.Stamp.cmp(c.last) > 0 {
+			c.last, c.raw = op.Stamp, op.Raw
+		}
+		return true
 	case Delete:
 		if op.Stamp.cmp(c.deleted) > 0 {
 			c.deleted = op.Stamp
@@ -88,6 +109,54 @@ func (s *state) apply(op Op) bool {
 		}
 	}
 	return false
+}
+
+// Learned is a candidate of the user dictionary: how many times it was
+// confirmed (on every device, after its latest deletion) and when last.
+type Learned struct {
+	jisyo.Candidate
+	Count int
+	Last  time.Time
+}
+
+// Entry is a reading of the user dictionary.
+type Entry struct {
+	Candidates []Learned // the latest confirmed first
+	// Blocks are the candidates confirmed with an okurigana ("い" → 多).
+	Blocks map[string][]Learned
+}
+
+// entries are the readings of the state, by midashi ("おおi").
+func (s *state) entries() map[string]*Entry {
+	out := map[string]*Entry{}
+	for k, c := range s.cells {
+		if !c.live() {
+			continue
+		}
+		e := out[k.midashi]
+		if e == nil {
+			e = &Entry{Blocks: map[string][]Learned{}}
+			out[k.midashi] = e
+		}
+		l := Learned{jisyo.ParseCandidate(c.raw, strings.Contains(k.midashi, "#")), c.count(), time.Unix(0, c.last.T)}
+		if k.block == "" {
+			e.Candidates = append(e.Candidates, l)
+		} else {
+			e.Blocks[k.block] = append(e.Blocks[k.block], l)
+		}
+	}
+	byLast := func(a, b Learned) int { return cmp.Or(b.Last.Compare(a.Last), strings.Compare(a.Word, b.Word)) }
+	for m, e := range out {
+		if len(e.Candidates) == 0 {
+			delete(out, m) // a block without its candidates
+			continue
+		}
+		slices.SortFunc(e.Candidates, byLast)
+		for _, ls := range e.Blocks {
+			slices.SortFunc(ls, byLast)
+		}
+	}
+	return out
 }
 
 // view is a user dictionary as a file has it.
@@ -108,84 +177,6 @@ func (v *view) section(ari bool) []entry {
 		return v.ari
 	}
 	return v.nasi
-}
-
-// view makes the file of the state: in each section the readings by their
-// latest confirmation, in each the candidates by theirs.
-func (s *state) view() *view {
-	type acc struct {
-		latest Stamp
-		items  []*cellRef
-		blocks map[string][]*cellRef
-	}
-	byReading := map[[2]any]*acc{}
-	for k, c := range s.cells {
-		if !c.live() {
-			continue
-		}
-		rk := [2]any{k.ari, k.midashi}
-		a := byReading[rk]
-		if a == nil {
-			a = &acc{blocks: map[string][]*cellRef{}}
-			byReading[rk] = a
-		}
-		r := &cellRef{k.word, c}
-		if k.block == "" {
-			a.items = append(a.items, r)
-			if c.confirm.cmp(a.latest) > 0 {
-				a.latest = c.confirm
-			}
-		} else {
-			a.blocks[k.block] = append(a.blocks[k.block], r)
-		}
-	}
-	type line struct {
-		ari    bool
-		e      entry
-		latest Stamp
-	}
-	var lines []line
-	for rk, a := range byReading {
-		if len(a.items) == 0 {
-			continue // a block without its candidates is not a line
-		}
-		e := entry{midashi: rk[1].(string), blocks: map[string][]string{}}
-		e.items = raws(a.items)
-		for b, rs := range a.blocks {
-			e.blocks[b] = raws(rs)
-			e.order = append(e.order, b)
-		}
-		slices.Sort(e.order)
-		lines = append(lines, line{rk[0].(bool), e, a.latest})
-	}
-	slices.SortFunc(lines, func(a, b line) int {
-		return cmp.Or(b.latest.cmp(a.latest), strings.Compare(a.e.midashi, b.e.midashi))
-	})
-	v := &view{}
-	for _, l := range lines {
-		if l.ari {
-			v.ari = append(v.ari, l.e)
-		} else {
-			v.nasi = append(v.nasi, l.e)
-		}
-	}
-	return v
-}
-
-type cellRef struct {
-	word string
-	c    *cell
-}
-
-func raws(rs []*cellRef) []string {
-	slices.SortFunc(rs, func(a, b *cellRef) int {
-		return cmp.Or(b.c.confirm.cmp(a.c.confirm), strings.Compare(a.word, b.word))
-	})
-	out := make([]string, len(rs))
-	for i, r := range rs {
-		out[i] = r.c.raw
-	}
-	return out
 }
 
 // Markers of the sections, as goda-skk writes them.

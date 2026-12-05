@@ -1,10 +1,12 @@
 package rank
 
 import (
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/gw31415/neoskkd/internal/jisyo"
+	"github.com/gw31415/neoskkd/internal/userdict"
 )
 
 // fake scores the outputs it knows, after a left context it records.
@@ -29,8 +31,8 @@ func (f fake) Score(left, _ string, vs [][]Variant) ([]float64, time.Duration, e
 
 func cands(ws ...string) []Source {
 	var out []Source
-	for _, w := range ws {
-		out = append(out, Source{jisyo.Candidate{Word: w, Kind: jisyo.Word}, FromDict})
+	for i, w := range ws {
+		out = append(out, Source{Candidate: jisyo.Candidate{Word: w, Kind: jisyo.Word}, From: FromDict, Rank: i})
 	}
 	return out
 }
@@ -73,9 +75,9 @@ func TestRankKinds(t *testing.T) {
 	var left string
 	r := New(fake{map[string]float64{"第一回": -1, "一回": -9}, &left}, Params{TopK: 2})
 	cs := []Source{
-		{jisyo.Candidate{Word: "#1回", Kind: jisyo.Numeric}, FromDict},
-		{jisyo.Candidate{Word: "(lisp)", Kind: jisyo.Lisp}, FromDict},
-		{jisyo.Candidate{Word: "回", Kind: jisyo.Word}, FromDict},
+		{Candidate: jisyo.Candidate{Word: "#1回", Kind: jisyo.Numeric}, From: FromDict, Rank: 0},
+		{Candidate: jisyo.Candidate{Word: "(lisp)", Kind: jisyo.Lisp}, From: FromDict, Rank: 1},
+		{Candidate: jisyo.Candidate{Word: "回", Kind: jisyo.Word}, From: FromDict, Rank: 2},
 	}
 	res, _ := r.Rank(Query{Reading: "#かい", Before: "第"}, cs)
 	// Fewer than two to score: the order as it was.
@@ -98,8 +100,34 @@ func TestCurrentSentence(t *testing.T) {
 }
 
 func TestMerge(t *testing.T) {
-	m := Merge([]jisyo.Candidate{{Word: "公演"}}, []jisyo.Candidate{{Word: "公園"}, {Word: "公演"}})
-	if len(m) != 2 || m[0].Word != "公演" || m[0].From != FromUser || m[1].From != FromDict {
-		t.Errorf("%+v", m)
+	now := time.Now()
+	w := func(s string) jisyo.Candidate { return jisyo.Candidate{Word: s, Kind: jisyo.Word} }
+	user := []userdict.Learned{
+		{Candidate: w("公演"), Count: 1, Last: now},
+		{Candidate: w("孔園"), Count: 1, Last: now.Add(-60 * 24 * time.Hour)},
+		{Candidate: w("好園"), Count: 1, Last: now},
+	}
+	m := Merge(user, []jisyo.Candidate{w("公園"), w("講演"), w("公演"), w("孔園")})
+	if len(m) != 5 || m[2].Word != "公演" || m[2].From != FromUser || m[2].Rank != 2 || m[0].From != FromDict || m[4].Rank != -1 {
+		t.Fatalf("%+v", m)
+	}
+	// Without the model: by the priors. 好園, only in the user dictionary
+	// (registered), first; 公演 confirmed now goes up past 公園
+	// (2·log 2 − log 3 > 0); 孔園, two half-lives ago, does not pass 講演.
+	r := New(nil, Params{Now: func() time.Time { return now }})
+	res, _ := r.Rank(Query{Reading: "こうえん", Before: "教授の"}, m)
+	var got []string
+	for _, c := range res.Candidates {
+		got = append(got, c.Word)
+	}
+	if strings.Join(got, " ") != "好園 公演 公園 講演 孔園" {
+		t.Errorf("%v", got)
+	}
+	// With the model sure of 講演: it wins over the confirmation.
+	var left string
+	r = New(fake{map[string]float64{"講演": -1, "公演": -6, "公園": -5, "孔園": -9, "好園": -9}, &left}, Params{Now: func() time.Time { return now }})
+	res, _ = r.Rank(Query{Reading: "こうえん", Before: "教授の"}, m)
+	if res.Candidates[0].Word != "講演" {
+		t.Errorf("%+v", res.Candidates)
 	}
 }

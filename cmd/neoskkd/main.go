@@ -48,6 +48,8 @@ type common struct {
 	threads           int
 	topK, k           int
 	wRank, margin     float64
+	wUser             float64
+	halfLife          time.Duration
 	scale             float64
 	verbose, llamaV   bool
 }
@@ -64,6 +66,8 @@ func (c *common) flags(fs *flag.FlagSet) {
 	fs.IntVar(&c.threads, "threads", 0, "threads of the CPU (0: llama.cpp's default)")
 	fs.IntVar(&c.topK, "top-k", 12, "candidates scored, from the first")
 	fs.Float64Var(&c.wRank, "w-rank", 1.0, "weight of the order of the dictionaries")
+	fs.Float64Var(&c.wUser, "w-user", 2.0, "weight of the confirmations of the user dictionary")
+	fs.DurationVar(&c.halfLife, "half-life", 30*24*time.Hour, "the bonus of a confirmation halves in this")
 	fs.Float64Var(&c.margin, "margin", 2.0, "the first is sure when its score exceeds the second's by this")
 	fs.StringVar(&c.pre, "pre", "olmo", `the pre-tokenizer of the model ("-" for that of the file)`)
 	fs.StringVar(&c.rightContext, "right-context", "auto", "whether the model uses the text after (auto: by the name, zenz-v3.2 and later)")
@@ -139,7 +143,7 @@ func fileExists(p string) bool {
 }
 
 func (c *common) rankParams(always bool) rank.Params {
-	return rank.Params{TopK: c.topK, WRank: c.wRank, Margin: c.margin, Always: always}
+	return rank.Params{TopK: c.topK, WRank: c.wRank, WUser: c.wUser, HalfLife: c.halfLife, Margin: c.margin, Always: always}
 }
 
 func modelName(path string) string {
@@ -175,7 +179,7 @@ func serve(args []string) error {
 	c.flags(fs)
 	socket := fs.String("socket", protocol.DefaultSocket(), "the Unix socket")
 	var users list
-	fs.Var(&users, "user-dict", "the client's user dictionary, kept as operations and written back: PATH or CLIENT=PATH (repeat; ':euc-jp' after PATH for EUC-JP)")
+	fs.Var(&users, "user-dict", "the client's user dictionary, taken and emptied (its confirmations kept as operations): PATH or CLIENT=PATH (repeat; ':euc-jp' after PATH for EUC-JP)")
 	stateDir := fs.String("state", userdict.DefaultStateDir(), "where the operations of the user dictionaries and the name of this device are kept")
 	fs.Parse(args)
 
@@ -183,7 +187,7 @@ func serve(args []string) error {
 	if err != nil {
 		return err
 	}
-	e := &server.Engine{Dicts: ds, User: map[string]*userdict.Store{}, Verbose: c.verbose}
+	e := &server.Engine{Dicts: ds, User: map[string]*userdict.Store{}, Verbose: c.verbose, Params: c.rankParams(false)}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	for _, u := range users {

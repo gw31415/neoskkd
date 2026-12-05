@@ -1,11 +1,13 @@
 package userdict
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 const start = `;; okuri-ari entries.
@@ -57,11 +59,18 @@ func kinds(ops []Op) string {
 	return strings.Join(out, ", ")
 }
 
+const empty = ";; okuri-ari entries.\n;; okuri-nasi entries.\n"
+
+// words are the candidates of m, the latest confirmed first, with their
+// counts: "講演2".
 func words(s *Store, m string) []string {
 	e, _ := s.Lookup(m)
+	if e == nil {
+		return nil
+	}
 	var out []string
 	for _, c := range e.Candidates {
-		out = append(out, c.Word)
+		out = append(out, fmt.Sprintf("%s%d", c.Word, c.Count))
 	}
 	return out
 }
@@ -71,32 +80,27 @@ func TestImport(t *testing.T) {
 	path := filepath.Join(dir, "user-jisyo")
 	os.WriteFile(path, []byte(start), 0o600)
 	s := open(t, dir, "a", path)
-	if got := read(t, path); got != start {
-		t.Errorf("written though the same:\n%s", got)
+	if got := read(t, path); got != empty {
+		t.Errorf("not emptied:\n%s", got)
 	}
-	if got := words(s, "こうえん"); !slices.Equal(got, []string{"公演", "講演"}) {
+	if got := words(s, "こうえん"); !slices.Equal(got, []string{"公演1", "講演1"}) {
 		t.Errorf("%v", got)
 	}
-	if e, _ := s.Lookup("きk"); e.Blocks["く"][0].Word != "効" {
+	if e, _ := s.Lookup("こうえん"); e.Candidates[1].Annotation != "lecture" {
+		t.Errorf("%+v", e)
+	}
+	if e, _ := s.Lookup("きk"); len(e.Blocks["く"]) != 1 || e.Blocks["く"][0].Word != "効" {
 		t.Errorf("%+v", e)
 	}
 	if got := s.Complete("こう"); !slices.Equal(got, []string{"こうえん"}) {
 		t.Errorf("%v", got)
 	}
-	// Another record of the same file makes the same dictionary.
-	ops, _ := s.Ops(0)
-	if len(ops) != 7 {
+	if ops, _ := s.Ops(0); len(ops) != 7 {
 		t.Errorf("%d: %s", len(ops), kinds(ops))
-	}
-	st := newState()
-	for _, o := range ops {
-		st.apply(o)
-	}
-	if got := st.view().format(); got != start {
-		t.Errorf("view of the ops:\n%s", got)
 	}
 }
 
+// What goda writes after it read the empty file: the reading it learned.
 func TestClientChanges(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "user-jisyo")
@@ -104,55 +108,44 @@ func TestClientChanges(t *testing.T) {
 	s := open(t, dir, "a", path)
 	ops0, _ := s.Ops(0)
 	since := ops0[len(ops0)-1].T
+	next := func(want string) {
+		t.Helper()
+		ops, _ := s.Ops(since)
+		if got := kinds(ops); got != want {
+			t.Errorf("%s, want %s", got, want)
+		}
+		if len(ops) > 0 {
+			since = ops[len(ops)-1].T
+		}
+	}
 
-	// A confirmation: 講演 first, こうえん to the top (as goda writes it).
-	learned := strings.Replace(start, "こうえん /公演/講演;lecture/\nかんじ /漢字/\n", "こうえん /講演;lecture/公演/\nかんじ /漢字/\n", 1)
-	write(t, s, path, learned)
-	ops, _ := s.Ops(since)
-	if got := kinds(ops); got != "confirm こうえん:講演" {
-		t.Errorf("%s", got)
-	}
-	since = ops[len(ops)-1].T
-	// かんじ learned: to the top.
-	learned2 := strings.Replace(learned, "こうえん /講演;lecture/公演/\nかんじ /漢字/\n", "かんじ /感じ/漢字/\nこうえん /講演;lecture/公演/\n", 1)
-	write(t, s, path, learned2)
-	ops, _ = s.Ops(since)
-	if got := kinds(ops); got != "confirm かんじ:感じ" {
-		t.Errorf("%s", got)
-	}
-	since = ops[len(ops)-1].T
-	// With okurigana: 聞 first, in a new block of け.
-	learned3 := strings.Replace(learned2, "きk /効/聞/[く/効/]/\nおおi /多/\n", "きk /聞/効/[く/効/]/[け/聞/]/\nおおi /多/\n", 1)
-	write(t, s, path, learned3)
-	ops, _ = s.Ops(since)
-	if got := kinds(ops); got != "confirm きk[け]:聞, confirm きk:聞" {
-		t.Errorf("%s", got)
-	}
-	since = ops[len(ops)-1].T
-	// A purge.
-	purged := strings.Replace(learned3, "こうえん /講演;lecture/公演/", "こうえん /講演;lecture/", 1)
-	write(t, s, path, purged)
-	ops, _ = s.Ops(since)
-	if got := kinds(ops); got != "delete こうえん:公演" {
-		t.Errorf("%s", got)
-	}
-	if got := read(t, path); got != purged {
-		t.Errorf("written back:\n%s", got)
-	}
-	if got := words(s, "こうえん"); !slices.Equal(got, []string{"講演"}) {
+	write(t, s, path, empty+"こうえん /講演;lecture/\n")
+	next("confirm こうえん:講演")
+	if got := words(s, "こうえん"); !slices.Equal(got, []string{"講演2", "公演1"}) {
 		t.Errorf("%v", got)
+	}
+	if got := read(t, path); got != empty {
+		t.Errorf("not emptied:\n%s", got)
+	}
+	// The same again: confirmed again.
+	write(t, s, path, empty+"こうえん /講演;lecture/\n")
+	next("confirm こうえん:講演")
+	if got := words(s, "こうえん"); !slices.Equal(got, []string{"講演3", "公演1"}) {
+		t.Errorf("%v", got)
+	}
+	// With okurigana: the block too.
+	write(t, s, path, ";; okuri-ari entries.\nきk /聞/[く/聞/]/\n;; okuri-nasi entries.\n")
+	next("confirm きk[く]:聞, confirm きk:聞")
+	if e, _ := s.Lookup("きk"); e.Candidates[0].Word != "聞" || len(e.Blocks["く"]) != 2 {
+		t.Errorf("%+v", e)
 	}
 
 	// While the server is not running.
 	s.Close()
-	down := strings.Replace(purged, "かんじ /感じ/漢字/\n", "", 1)
-	os.WriteFile(path, []byte(down), 0o600)
+	os.WriteFile(path, []byte(empty+"あい /愛/\n"), 0o600)
 	s = open(t, dir, "a", path)
-	ops, _ = s.Ops(since)
-	if got := kinds(ops); !strings.HasSuffix(got, "delete かんじ:感じ, delete かんじ:漢字") {
-		t.Errorf("%s", got)
-	}
-	if got := read(t, path); got != down {
+	next("confirm あい:愛")
+	if got := read(t, path); got != empty {
 		t.Errorf("%s", got)
 	}
 }
@@ -162,43 +155,31 @@ func TestSync(t *testing.T) {
 	pa, pb := filepath.Join(dir, "a-jisyo"), filepath.Join(dir, "b-jisyo")
 	os.WriteFile(pa, []byte(start), 0o600)
 	a := open(t, dir, "a", pa)
-	b := open(t, dir, "b", pb) // no file yet
-	all, _ := a.Ops(0)
-	if err := b.Apply(all); err != nil {
-		t.Fatal(err)
-	}
-	if got := read(t, pb); got != start {
-		t.Errorf("b:\n%s", got)
-	}
-	// Both learn at once; the operations go both ways.
-	write(t, a, pa, strings.Replace(start, "こうえん /公演/講演;lecture/\n", "", 1)+"")
-	write(t, a, pa, strings.Replace(read(t, pa), ";; okuri-nasi entries.\n", ";; okuri-nasi entries.\nこうえん /講演;lecture/公演/\n", 1))
-	write(t, a, pa, strings.Replace(read(t, pa), ";; okuri-nasi entries.\n", ";; okuri-nasi entries.\nいぬ /犬/\n", 1))
-	write(t, b, pb, strings.Replace(start, ";; okuri-nasi entries.\n", ";; okuri-nasi entries.\nあい /愛/\n", 1))
+	b := open(t, dir, "b", pb) // no file
+	write(t, b, pb, empty+"こうえん /講演/\n")
 	opsA, _ := a.Ops(0)
 	opsB, _ := b.Ops(0)
-	if err := a.Apply(opsB); err != nil {
-		t.Fatal(err)
+	for range 2 { // twice: the same
+		if err := a.Apply(opsB); err != nil {
+			t.Fatal(err)
+		}
+		if err := b.Apply(opsA); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if err := b.Apply(opsA); err != nil {
-		t.Fatal(err)
+	for _, s := range []*Store{a, b} {
+		if got := words(s, "こうえん"); !slices.Equal(got, []string{"講演2", "公演1"}) {
+			t.Errorf("%s: %v", s.Device(), got)
+		}
 	}
-	fa, fb := read(t, pa), read(t, pb)
-	if fa != fb {
-		t.Errorf("not the same:\n%s\n%s", fa, fb)
+	if got := read(t, pb); got != empty {
+		t.Errorf("%s", got)
 	}
-	if !strings.Contains(fa, "いぬ /犬/\nこうえん /講演;lecture/公演/\n") || !strings.Contains(fa, "あい /愛/") {
-		t.Errorf("%s", fa)
-	}
-	// goda writes before it read ours: what it lacks of ours is kept.
-	stale := strings.Replace(start, "かんじ /漢字/\n", "", 1)
-	stale = strings.Replace(stale, ";; okuri-nasi entries.\n", ";; okuri-nasi entries.\nかんじ /感じ/漢字/\nあい /愛/\n", 1)
-	write(t, b, pb, stale) // made from b's own last file, not from the one with いぬ
-	got := read(t, pb)
-	if !strings.Contains(got, "いぬ /犬/") || !strings.Contains(got, "こうえん /講演;lecture/公演/") || !strings.Contains(got, ";; okuri-nasi entries.\nかんじ /感じ/漢字/\n") {
-		t.Errorf("lost:\n%s", got)
-	}
-	if got := words(b, "あい"); !slices.Equal(got, []string{"愛"}) {
+	// A deletion on a: after it, b's confirmations do not count.
+	del := Op{Kind: Delete, Midashi: "こうえん", Word: "講演", Stamp: Stamp{T: time.Now().UnixNano() + 1e9, Dev: "a"}}
+	a.Apply([]Op{del})
+	b.Apply([]Op{del})
+	if got := words(b, "こうえん"); !slices.Equal(got, []string{"公演1"}) {
 		t.Errorf("%v", got)
 	}
 }
@@ -212,7 +193,7 @@ func TestEUCJP(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	if got := words(s, "あい"); !slices.Equal(got, []string{"愛"}) {
+	if got := words(s, "あい"); !slices.Equal(got, []string{"愛1"}) {
 		t.Errorf("%v", got)
 	}
 }

@@ -32,6 +32,9 @@ type Engine struct {
 	User map[string]*userdict.Store
 	// Verbose logs every lookup (with the text before it).
 	Verbose bool
+	// Params order the candidates by their priors until the model is
+	// loaded.
+	Params rank.Params
 
 	ranker    atomic.Pointer[rank.Ranker]
 	modelName atomic.Value // string
@@ -45,6 +48,32 @@ func (e *Engine) SetRanker(r *rank.Ranker, modelName string) {
 
 // Ready reports whether the model is loaded.
 func (e *Engine) Ready() bool { return e.ranker.Load() != nil }
+
+// order is the ranker of the model, or that of the priors.
+func (e *Engine) order() *rank.Ranker {
+	if r := e.ranker.Load(); r != nil {
+		return r
+	}
+	return rank.New(nil, e.Params)
+}
+
+// learned is the candidates of the user dictionary for midashi: with okuri,
+// the confirmations of those confirmed with it.
+func (e *Engine) learned(client, midashi, okuri string) []userdict.Learned {
+	u, ok := e.user(client).Lookup(midashi)
+	if !ok {
+		return nil
+	}
+	out := slices.Clone(u.Candidates)
+	for _, b := range u.Blocks[okuri] {
+		for i := range out {
+			if out[i].Word == b.Word {
+				out[i].Count, out[i].Last = b.Count, b.Last
+			}
+		}
+	}
+	return out
+}
 
 func (e *Engine) user(client string) *userdict.Store {
 	if d, ok := e.User[client]; ok {
@@ -99,13 +128,11 @@ func (e *Engine) complete(req protocol.Request) protocol.Response {
 	if len(keys) > limit {
 		keys = keys[:limit]
 	}
+	r := rank.New(nil, e.Params)
 	for _, k := range keys {
-		var user []jisyo.Candidate
-		if ue, ok := u.Lookup(k); ok {
-			user = ue.Candidates
-		}
 		ent := protocol.Entry{Word: k}
-		for _, c := range rank.Merge(user, e.Dicts.Lookup(k).Candidates) {
+		res, _ := r.Rank(rank.Query{Reading: k}, rank.Merge(e.learned(req.Client, k, ""), e.Dicts.Lookup(k).Candidates))
+		for _, c := range res.Candidates {
 			ent.Candidates = append(ent.Candidates, protocol.Candidate{Text: c.Word, Annotation: c.Annotation, Kind: string(c.Kind), From: string(c.From)})
 		}
 		if len(ent.Candidates) > 0 {
@@ -178,22 +205,11 @@ func (e *Engine) lookup(req protocol.Request) protocol.Response {
 	if req.Word == "" {
 		return resp
 	}
-	var user []jisyo.Candidate
-	if u, ok := e.user(req.Client).Lookup(req.Word); ok {
-		user = u.Ordered(req.Okuri)
-	}
 	dict := e.Dicts.Lookup(req.Word).Ordered(req.Okuri)
-	cands := rank.Merge(user, dict)
-	res := rank.Result{}
-	for _, c := range cands {
-		res.Candidates = append(res.Candidates, rank.Ranked{Source: c})
-	}
-	if r := e.ranker.Load(); r != nil && len(cands) >= 2 {
-		var err error
-		res, err = r.Rank(q, cands)
-		if err != nil {
-			log.Printf("%s: %v (the order of the dictionaries)", req.Word, err)
-		}
+	cands := rank.Merge(e.learned(req.Client, req.Word, req.Okuri), dict)
+	res, err := e.order().Rank(q, cands)
+	if err != nil {
+		log.Printf("%s: %v (the priors only)", req.Word, err)
 	}
 	n := len(res.Candidates)
 	if req.N > 0 {

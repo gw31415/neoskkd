@@ -203,49 +203,22 @@ func TestEngine(t *testing.T) {
 	}
 }
 
-// The candidate the user dictionary learned stays first, even when
-// neoskkd is sure of another: goda-skk.vim v0.23.0 does not let Prefer take
-// its place (lookupQuery.learnedFirst: a homophone chosen by the text was
-// wrong where it did).
-func TestEngineLearned(t *testing.T) {
-	socket, _ := startServer(t)
-	nd := neoskkdict.New(neoskkdict.Params{Socket: socket})
-	v := newVim(t, engine.Prefer(nd))
-	// 公演 learned (the third, chosen with two spaces).
-	v.typ("Kouenn   <c-j>")
-	if !strings.HasSuffix(v.line, "公演") {
-		t.Fatalf("learning: %q", v.line)
-	}
-	// After "教授の", neoskkd is sure of 講演; 公演 learned stays first.
-	v.line = "教授の"
-	v.typ("Kouenn <c-j>")
-	if v.line != "教授の公演" {
-		t.Errorf("learned: %q", v.line)
-	}
-	// A reading not learned: 講演.
-	v = newVim(t, engine.Prefer(nd))
-	v.line = "教授の"
-	v.typ("Kouenn <c-j>")
-	if v.line != "教授の講演" {
-		t.Errorf("not learned: %q", v.line)
-	}
-}
-
-// The user dictionary of goda-skk.vim, kept by neoskkd as operations:
-// what goda writes becomes operations, operations of another device are
-// written back, and goda reads them.
+// The user dictionary of goda-skk.vim, taken by neoskkd: goda learns in
+// its file, neoskkd keeps the confirmation and empties it. A word learned
+// is then scored with the others, not put first whatever the text.
 func TestEngineUserDict(t *testing.T) {
 	tmp := t.TempDir()
 	user := filepath.Join(tmp, "user-jisyo")
 	socket, _ := startServer(t, "--user-dict", user, "--state", filepath.Join(tmp, "state"))
 	nd := neoskkdict.New(neoskkdict.Params{Socket: socket})
 	ctx := context.Background()
-	// ops waits until neoskkd has the operations after since, as "kind
-	// midashi:word".
-	ops := func(since int64, want string) ([]userdict.Op, int64) {
+	// ops waits until neoskkd has the operations after since ("kind
+	// midashi:word") and goda's file is empty.
+	ops := func(since int64, want string) int64 {
 		t.Helper()
 		var got []userdict.Op
-		for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		var file []byte
+		for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
 			r, err := nd.Ask(ctx, protocol.Request{Op: protocol.OpUserOps, Since: since})
 			if err != nil || r == nil || r.Error != "" {
 				t.Fatalf("user_ops: %+v %v", r, err)
@@ -256,40 +229,49 @@ func TestEngineUserDict(t *testing.T) {
 			for _, o := range got {
 				ks = append(ks, o.Kind+" "+o.Midashi+":"+o.Word)
 			}
-			if strings.Join(ks, ", ") == want {
-				return got, got[len(got)-1].T
+			file, _ = os.ReadFile(user)
+			if strings.Join(ks, ", ") == want && string(file) == ";; okuri-ari entries.\n;; okuri-nasi entries.\n" {
+				return got[len(got)-1].T
 			}
 		}
-		t.Fatalf("ops after %d: %+v, want %s", since, got, want)
-		return nil, 0
+		t.Fatalf("ops after %d: %+v, want %s; file:\n%s", since, got, want, file)
+		return 0
 	}
 	v := newVimUser(t, user, engine.Prefer(nd))
-	// A confirmation.
+	// 公演 learned (the third, chosen with two spaces).
 	v.typ("Kouenn   <c-j>")
 	if !strings.HasSuffix(v.line, "公演") {
 		t.Fatalf("learning: %q", v.line)
 	}
-	_, since := ops(0, "confirm こうえん:公演")
+	since := ops(0, "confirm こうえん:公演")
+	// Without the text before: 公演, up by its confirmation.
+	v.line = ""
+	v.typ("Kouenn <c-j>")
+	if v.line != "公演" {
+		t.Errorf("no text: %q", v.line)
+	}
+	since = ops(since, "confirm こうえん:公演")
+	// After "教授の", the model is surer of 講演 than the bonus of 公演.
+	v.line = "教授の"
+	v.typ("Kouenn <c-j>")
+	if v.line != "教授の講演" {
+		t.Errorf("learned: %q", v.line)
+	}
+	since = ops(since, "confirm こうえん:講演")
 	// A completion confirmed.
 	v.p.CompleteDone(ctx, v, engine.OkuriNasi, "こうえんかい", "講演会", "講演会")
-	_, since = ops(since, "confirm こうえんかい:講演会")
-	// A purge.
-	v.line = ""
-	v.confirm = 1
-	v.typ("Kouenn X")
-	_, since = ops(since, "delete こうえん:公演")
-	// Another device confirms 公園; goda reads it at its next lookup.
-	remote, _ := json.Marshal([]userdict.Op{{Kind: userdict.Confirm, Midashi: "こうえん", Word: "公園", Raw: "公園", Stamp: userdict.Stamp{T: since + 1, Dev: "remote"}}})
-	if r, err := nd.Ask(ctx, protocol.Request{Op: protocol.OpUserApply, Ops: remote}); err != nil || r.Error != "" {
+	since = ops(since, "confirm こうえんかい:講演会")
+	// Another device confirms 公園 many times: neoskkd has it.
+	var remote []userdict.Op
+	for i := range 5 {
+		remote = append(remote, userdict.Op{Kind: userdict.Confirm, Midashi: "こうえん", Word: "公園", Raw: "公園", Stamp: userdict.Stamp{T: since + 1 + int64(i), Dev: "remote"}})
+	}
+	b, _ := json.Marshal(remote)
+	if r, err := nd.Ask(ctx, protocol.Request{Op: protocol.OpUserApply, Ops: b}); err != nil || r.Error != "" {
 		t.Fatalf("user_apply: %+v %v", r, err)
 	}
-	b, _ := os.ReadFile(user)
-	if !strings.Contains(string(b), "こうえん /公園/") {
-		t.Errorf("not written back:\n%s", b)
+	r, err := nd.Ask(ctx, protocol.Request{Op: protocol.OpLookup, Type: protocol.TypeNasi, Word: "こうえん"})
+	if err != nil || len(r.Candidates) == 0 || r.Candidates[0].Text != "公園" || r.Candidates[0].From != "user" {
+		t.Errorf("remote: %+v %v", r, err)
 	}
-	got := v.p.Lookup(ctx, engine.OkuriNasi, "こうえん")
-	if len(got) == 0 || got[0] != "公園" {
-		t.Errorf("goda: %v", got)
-	}
-	t.Logf("%s", b)
 }

@@ -37,18 +37,16 @@ type Options struct {
 	DeviceFile string
 }
 
-// Store is a user dictionary kept as operations: it follows the client's
-// file and writes back the dictionary of the operations.
+// Store is a user dictionary kept as operations: it takes what the client
+// writes in its file, and empties it.
 type Store struct {
 	opt Options
 
 	mu      sync.Mutex
 	st      *state
 	clock   int64
-	before  *view  // the client's last file
-	written *view  // our last write, until the client rewrites the file
 	seen    string // the hash of the file as last read or written
-	entries map[string]jisyo.Entry
+	entries map[string]*Entry
 	logf    *os.File
 }
 
@@ -76,7 +74,7 @@ func Open(opt Options) (*Store, error) {
 	if err := os.MkdirAll(filepath.Dir(opt.Log), 0o700); err != nil {
 		return nil, err
 	}
-	s := &Store{opt: opt, st: newState(), before: &view{}}
+	s := &Store{opt: opt, st: newState()}
 	if err := s.readLog(); err != nil {
 		return nil, err
 	}
@@ -85,8 +83,6 @@ func Open(opt Options) (*Store, error) {
 		return nil, err
 	}
 	s.logf = f
-	// The client's last file is the state's: the difference is the client's.
-	s.before = s.st.view()
 	if err := s.Sync(); err != nil {
 		f.Close()
 		return nil, err
@@ -164,7 +160,7 @@ func hash(b []byte) string {
 }
 
 // Sync reads the client's file: what it changed becomes operations, and
-// the dictionary of the state is written back if the file differs.
+// the file is emptied.
 func (s *Store) Sync() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -187,32 +183,22 @@ func (s *Store) Sync() error {
 				return fmt.Errorf("%s: %w", s.opt.Path, err)
 			}
 		}
+		// The client read the empty file before it learned (goda reads
+		// the file again at every lookup): all it has is new.
 		next = parseView(string(text))
-		base := s.before
-		if s.written != nil && loaded(next, s.written, s.before) {
-			base = s.written
-		}
-		ops := diff(base, next, s.stamp)
+		ops := diff(&view{}, next, s.stamp)
 		for _, op := range ops {
 			s.st.apply(op)
 		}
 		if err := s.record(ops); err != nil {
 			return err
 		}
-		s.before, s.written = next, nil
 	}
-	return s.materialize(b == nil, next)
-}
-
-// materialize makes the entries of the state and writes the file if it
-// differs from file (missing: written if the state has any).
-func (s *Store) materialize(missing bool, file *view) error {
-	v := s.st.view()
-	s.entries = v.entries()
-	if missing && len(v.ari)+len(v.nasi) == 0 || !missing && v.same(file) {
+	s.entries = s.st.entries()
+	if b == nil || next.same(&view{}) {
 		return nil
 	}
-	return s.write(v)
+	return s.write(&view{})
 }
 
 func (s *Store) write(v *view) error {
@@ -233,12 +219,11 @@ func (s *Store) write(v *view) error {
 	if err := os.Rename(tmp, s.opt.Path); err != nil {
 		return err
 	}
-	s.written, s.seen = v, hash(text)
+	s.seen = hash(text)
 	return nil
 }
 
-// Apply merges operations of other devices, and writes the file if the
-// dictionary changed.
+// Apply merges operations of other devices.
 func (s *Store) Apply(ops []Op) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -258,11 +243,8 @@ func (s *Store) Apply(ops []Op) error {
 	if err := s.record(kept); err != nil {
 		return err
 	}
-	file := s.written
-	if file == nil {
-		file = s.before
-	}
-	return s.materialize(false, file)
+	s.entries = s.st.entries()
+	return nil
 }
 
 // Ops gives the operations of the record whose time is after since.
@@ -333,7 +315,7 @@ func (s *Store) Watch(ctx context.Context) {
 
 const (
 	poll        = 5 * time.Second
-	debounceFor = 50 * time.Millisecond
+	debounceFor = 5 * time.Millisecond
 )
 
 // Close closes the record.
@@ -344,9 +326,9 @@ func (s *Store) Close() error {
 }
 
 // Lookup gives the entry of midashi ("おおi").
-func (s *Store) Lookup(midashi string) (jisyo.Entry, bool) {
+func (s *Store) Lookup(midashi string) (*Entry, bool) {
 	if s == nil {
-		return jisyo.Entry{}, false
+		return nil, false
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -363,22 +345,11 @@ func (s *Store) Complete(prefix string) []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var out []string
-	for k, e := range s.entries {
-		if e.Okuri == "" && len(k) > len(prefix) && strings.HasPrefix(k, prefix) {
+	for k := range s.entries {
+		if _, okuri := jisyo.SplitMidashi(k); okuri == "" && len(k) > len(prefix) && strings.HasPrefix(k, prefix) {
 			out = append(out, k)
 		}
 	}
 	return out
 }
 
-// entries are the lines of v as jisyo reads them.
-func (v *view) entries() map[string]jisyo.Entry {
-	out := map[string]jisyo.Entry{}
-	text := v.format()
-	for line := range strings.SplitSeq(text, "\n") {
-		if e, ok := jisyo.ParseLine(line); ok {
-			out[e.Midashi()] = e
-		}
-	}
-	return out
-}

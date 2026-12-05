@@ -4,7 +4,7 @@ SKK の変換候補を、カーソルの前の文脈に合わせて並べ替え�
 
 ```
 goda-skk ──neoskkdict──Unix ソケット (JSON 行)──▶ neoskkd ─┬─ SKK 辞書 (mmap、ハッシュ索引)
-                                                          ├─ ユーザー辞書 (操作の記録、goda のファイルに書き戻す)
+                                                          ├─ ユーザー辞書 (確定の記録。goda のファイルは取り込んで空にする)
                                                           └─ モデル: shuntelligence (既定) か zenz (llama.cpp)
 ```
 
@@ -39,9 +39,12 @@ import "github.com/gw31415/neoskkd/neoskkdict"
 Dictionaries: []engine.Dictionary{
 	engine.Prefer(neoskkdict.New(neoskkdict.Params{})), // ソケットは既定の場所。補完もこれ
 },
+UserDictionary: "~/.skk/user-jisyo.utf8", // neoskkd の --user-dict と同じファイル
 ```
 
-- 並びは「ユーザー辞書が学習した候補 → neoskkd の並び」になる。goda-skk.vim v0.23.0 は、学習した候補が先頭にあるときは neoskkd が sure でも動かさない。学習していない読みでは neoskkd の並びがそのまま出る。
+- ユーザー辞書は neoskkd だけが持つ。goda が学習してファイルに書くと、neoskkd がすぐ確定として記録し、ファイルを空の辞書に差し替える。goda は変換のたびにファイルを読み直すので、自分では何も先頭に置かず、neoskkd の並びがそのまま出る。
+- 学習した語は無条件に先頭にはならない。確定の回数と新しさの加点がモデルの点数・辞書順と同じ式で比べられる (docs/protocol.md の「候補の並び」)。
+- goda の `X` (候補の削除) は neoskkd に届かない (goda は自分の辞書にある語しか消さない)。使わない語は加点が半減期で薄れていく。
 - `engine.NoLearn` は付けない (返すのは辞書の語なので、確定したら学習されてよい)。
 - 300ms 以内に答えない・つながらないときは候補なしになる (つながらないときは 5 秒ごとにしか試さない)。ほかに辞書が無いと、ユーザー辞書に無い読みは単語登録になるので、neoskkd は常駐させておく。
 
@@ -85,8 +88,8 @@ NEOSKKD_HUGE=myhugejisyo go test -run Huge -v ./internal/jisyo     # 大きな�
 | `protocol` | 通信の型 (cgo なし、クライアント用) |
 | `neoskkdict` | goda-skk.vim の辞書 (`OkuriDictionary`・`SureDictionary`) |
 | `internal/jisyo` | SKK-JISYO の読み込みと内部表現 (読みと送り・語と注釈・送り仮名ブロック・数値と Lisp を分けて持つ) |
-| `internal/userdict` | ユーザー辞書を操作の記録 (候補ごとの LWW) として持ち、goda のファイルとの差分を取り、書き戻す |
-| `internal/rank` | 候補の並べ方と sure |
+| `internal/userdict` | ユーザー辞書を確定・削除の操作の記録 (CRDT) として持つ。goda のファイルを取り込んで空にする |
+| `internal/rank` | 候補の並べ方 (事前の点数・モデル) と sure |
 | `internal/shunti` | shuntelligence のエンジンを呼ぶ |
 | `internal/zenz` | llama.cpp で zenz を呼ぶ (`-tags llama`) |
 | `internal/server` | Unix ソケットのサーバー |

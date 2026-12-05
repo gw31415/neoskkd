@@ -1,15 +1,23 @@
-// Package rank orders the candidates of a reading by the text before it:
-// the candidates of the user dictionary (in the order learned) and of the
-// dictionaries (in their order), the first TopK of them scored by the model
+// Package rank orders the candidates of a reading by the text before it.
+// Each candidate has a prior
 //
-//	score = lm − WRank·log(1+rank)
+//	prior = WUser·log(1+count)·2^(−age/HalfLife) − WRank·log(1+rank)
+//
+// where rank is its place in the dictionaries (0 for a word only the user
+// dictionary has), count how many times it was confirmed and age how long
+// ago last (no bonus for a word never confirmed). The candidates are in the
+// order of their priors; the first TopK of them, with the text before, are
+// ordered by
+//
+//	score = lm + prior
 //
 // where lm is the log probability of the candidate after the current
-// sentence of the text before, and rank its place in that order. The others
-// follow in their order.
+// sentence of the text before. A word learned is so not first whatever the
+// text: the model wins when it is sure enough.
 package rank
 
 import (
+	"cmp"
 	"math"
 	"slices"
 	"strings"
@@ -17,6 +25,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/gw31415/neoskkd/internal/jisyo"
+	"github.com/gw31415/neoskkd/internal/userdict"
 )
 
 // Variant is a reading and an output to score for a candidate: with
@@ -37,13 +46,17 @@ type Scorer interface {
 type Params struct {
 	TopK    int     // candidates scored (12)
 	WRank   float64 // weight of the order of the dictionaries (1.0)
+	WUser   float64 // weight of the confirmations (2.0)
+	// HalfLife halves the bonus of the confirmations (30 days).
+	HalfLife time.Duration
+	Now      func() time.Time
 	Margin  float64 // the first is sure when its score exceeds the second's by this (2.0)
 	MaxLeft int     // characters of the sentence used (40)
 	// Always scores even without text before (neoskkd bench).
 	Always bool
 }
 
-// Ranker orders candidates.
+// Ranker orders candidates (by their priors only without a Scorer).
 type Ranker struct {
 	s Scorer
 	p Params
@@ -56,6 +69,15 @@ func New(s Scorer, p Params) *Ranker {
 	}
 	if p.WRank == 0 {
 		p.WRank = 1.0
+	}
+	if p.WUser == 0 {
+		p.WUser = 2.0
+	}
+	if p.HalfLife <= 0 {
+		p.HalfLife = 30 * 24 * time.Hour
+	}
+	if p.Now == nil {
+		p.Now = time.Now
 	}
 	if p.Margin == 0 {
 		p.Margin = 2.0
@@ -74,15 +96,23 @@ const (
 	FromDict From = "dict"
 )
 
-// Source is a candidate from a dictionary.
+// Source is a candidate from the dictionaries and the user dictionary.
 type Source struct {
 	jisyo.Candidate
+	// From is FromUser for a word confirmed.
 	From From
+	// Rank is its place in the dictionaries (-1: not there).
+	Rank int
+	// Count is how many times it was confirmed, Last when.
+	Count int
+	Last  time.Time
 }
 
 // Ranked is a candidate in its new place.
 type Ranked struct {
 	Source
+	// Prior is the score without the model.
+	Prior float64
 	// Score is the total score, when HasScore: the TopK first, when the
 	// text before is known.
 	Score    float64
@@ -140,32 +170,64 @@ var okuriRows = map[string]string{
 	"r": "らりるれろ", "w": "わを", "x": "ぁぃぅぇぉゃゅょっ",
 }
 
-// Merge is the order goda gives them: those of the user dictionary, then
-// those of the dictionaries, each word once (the first kept).
-func Merge(user, dict []jisyo.Candidate) []Source {
+// Merge is the candidates of the dictionaries in their order, then the
+// words only the user dictionary has, each with its confirmations.
+func Merge(user []userdict.Learned, dict []jisyo.Candidate) []Source {
 	var out []Source
-	seen := map[string]bool{}
-	add := func(cs []jisyo.Candidate, f From) {
-		for _, c := range cs {
-			if !seen[c.Word] {
-				seen[c.Word] = true
-				out = append(out, Source{c, f})
-			}
+	at := map[string]int{}
+	for _, c := range dict {
+		if _, ok := at[c.Word]; !ok {
+			at[c.Word] = len(out)
+			out = append(out, Source{Candidate: c, From: FromDict, Rank: len(out)})
 		}
 	}
-	add(user, FromUser)
-	add(dict, FromDict)
+	for _, u := range user {
+		if i, ok := at[u.Word]; ok {
+			s := &out[i]
+			s.From, s.Count, s.Last = FromUser, u.Count, u.Last
+			if s.Annotation == "" {
+				s.Annotation = u.Annotation
+			}
+			continue
+		}
+		at[u.Word] = len(out)
+		out = append(out, Source{Candidate: u.Candidate, From: FromUser, Rank: -1, Count: u.Count, Last: u.Last})
+	}
 	return out
+}
+
+// prior is the score of c without the model.
+func (r *Ranker) prior(c Source) float64 {
+	p := 0.0
+	if c.Rank > 0 {
+		p -= r.p.WRank * math.Log1p(float64(c.Rank))
+	}
+	if c.Count > 0 {
+		age := max(r.p.Now().Sub(c.Last), 0)
+		p += r.p.WUser * math.Log1p(float64(c.Count)) * math.Exp2(-float64(age)/float64(r.p.HalfLife))
+	}
+	return p
+}
+
+func byScore(a, b float64) int {
+	switch {
+	case a > b:
+		return -1
+	case a < b:
+		return 1
+	}
+	return 0
 }
 
 // Rank orders the candidates of q.
 func (r *Ranker) Rank(q Query, cands []Source) (Result, error) {
 	res := Result{Candidates: make([]Ranked, len(cands))}
 	for i, c := range cands {
-		res.Candidates[i] = Ranked{Source: c}
+		res.Candidates[i] = Ranked{Source: c, Prior: r.prior(c)}
 	}
+	slices.SortStableFunc(res.Candidates, func(a, b Ranked) int { return byScore(a.Prior, b.Prior) })
 	left := CurrentSentence(q.Before, r.p.MaxLeft)
-	if left == "" && !r.p.Always {
+	if r.s == nil || left == "" && !r.p.Always {
 		return res, nil
 	}
 	var okuris []string
@@ -227,19 +289,11 @@ func (r *Ranker) Rank(q Query, cands []Source) (Result, error) {
 	}
 	ks := make([]keyed, len(head))
 	for i, c := range head {
-		c.Score = c.LM - r.p.WRank*math.Log1p(float64(i))
+		c.Score = c.LM + c.Prior
 		c.HasScore = true
 		ks[i] = keyed{c, i}
 	}
-	slices.SortStableFunc(ks, func(a, b keyed) int {
-		switch {
-		case a.Score > b.Score:
-			return -1
-		case a.Score < b.Score:
-			return 1
-		}
-		return a.rank - b.rank
-	})
+	slices.SortStableFunc(ks, func(a, b keyed) int { return cmp.Or(byScore(a.Score, b.Score), a.rank-b.rank) })
 	for i, k := range ks {
 		head[i] = k.Ranked
 	}

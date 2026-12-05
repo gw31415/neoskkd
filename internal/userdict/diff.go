@@ -139,39 +139,3 @@ func movedUp(rank []int) []bool {
 	}
 	return moved
 }
-
-// cells lists the candidates of v.
-func (v *view) cells() map[cellKey]bool {
-	out := map[cellKey]bool{}
-	for _, ari := range []bool{true, false} {
-		for _, e := range v.section(ari) {
-			for _, it := range e.items {
-				out[cellKey{ari, e.midashi, "", Word(it)}] = true
-			}
-			for b, its := range e.blocks {
-				for _, it := range its {
-					out[cellKey{ari, e.midashi, b, Word(it)}] = true
-				}
-			}
-		}
-	}
-	return out
-}
-
-// loaded reports whether next, the client's file, was made from written
-// (ours) and not from before (the client's last file): it has a candidate
-// only written has, or lacks one written deleted.
-func loaded(next, written, before *view) bool {
-	n, w, b := next.cells(), written.cells(), before.cells()
-	for k := range w {
-		if !b[k] && n[k] {
-			return true
-		}
-	}
-	for k := range b {
-		if !w[k] && !n[k] {
-			return true
-		}
-	}
-	return false
-}

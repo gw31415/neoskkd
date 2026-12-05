@@ -139,6 +139,10 @@ func TestClientChanges(t *testing.T) {
 	if e, _ := s.Lookup("きk"); e.Candidates[0].Word != "聞" || len(e.Blocks["く"]) != 2 {
 		t.Errorf("%+v", e)
 	}
+	// The ages in use: 講演 the two confirmations of 聞 after it, 公演 also the two of 講演.
+	if e, _ := s.Lookup("こうえん"); e.Candidates[0].Since != 2 || e.Candidates[1].Since != 4 {
+		t.Errorf("%+v", e.Candidates)
+	}
 
 	// While the server is not running.
 	s.Close()

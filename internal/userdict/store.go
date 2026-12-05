@@ -352,4 +352,3 @@ func (s *Store) Complete(prefix string) []string {
 	}
 	return out
 }
-

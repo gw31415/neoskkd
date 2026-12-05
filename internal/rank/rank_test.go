@@ -100,12 +100,11 @@ func TestCurrentSentence(t *testing.T) {
 }
 
 func TestMerge(t *testing.T) {
-	now := time.Now()
 	w := func(s string) jisyo.Candidate { return jisyo.Candidate{Word: s, Kind: jisyo.Word} }
 	user := []userdict.Learned{
-		{Candidate: w("公演"), Count: 1, Last: now},
-		{Candidate: w("孔園"), Count: 1, Last: now.Add(-60 * 24 * time.Hour)},
-		{Candidate: w("好園"), Count: 1, Last: now},
+		{Candidate: w("公演"), Count: 1},
+		{Candidate: w("孔園"), Count: 1, Since: 6000},
+		{Candidate: w("好園"), Count: 1},
 	}
 	m := Merge(user, []jisyo.Candidate{w("公園"), w("講演"), w("公演"), w("孔園")})
 	if len(m) != 5 || m[2].Word != "公演" || m[2].From != FromUser || m[2].Rank != 2 || m[0].From != FromDict || m[4].Rank != -1 {
@@ -113,8 +112,8 @@ func TestMerge(t *testing.T) {
 	}
 	// Without the model: by the priors. 好園, only in the user dictionary
 	// (registered), first; 公演 confirmed now goes up past 公園
-	// (2·log 2 − log 3 > 0); 孔園, two half-lives ago, does not pass 講演.
-	r := New(nil, Params{Now: func() time.Time { return now }})
+	// (2·log 2 − log 3 > 0); 孔園, two half-lives of use ago, does not pass 講演.
+	r := New(nil, Params{})
 	res, _ := r.Rank(Query{Reading: "こうえん", Before: "教授の"}, m)
 	var got []string
 	for _, c := range res.Candidates {
@@ -125,7 +124,7 @@ func TestMerge(t *testing.T) {
 	}
 	// With the model sure of 講演: it wins over the confirmation.
 	var left string
-	r = New(fake{map[string]float64{"講演": -1, "公演": -6, "公園": -5, "孔園": -9, "好園": -9}, &left}, Params{Now: func() time.Time { return now }})
+	r = New(fake{map[string]float64{"講演": -1, "公演": -6, "公園": -5, "孔園": -9, "好園": -9}, &left}, Params{})
 	res, _ = r.Rank(Query{Reading: "こうえん", Before: "教授の"}, m)
 	if res.Candidates[0].Word != "講演" {
 		t.Errorf("%+v", res.Candidates)

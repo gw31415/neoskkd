@@ -49,7 +49,7 @@ type common struct {
 	topK, k           int
 	wRank, margin     float64
 	wUser             float64
-	halfLife          time.Duration
+	halfLife          int
 	scale             float64
 	verbose, llamaV   bool
 }
@@ -67,7 +67,7 @@ func (c *common) flags(fs *flag.FlagSet) {
 	fs.IntVar(&c.topK, "top-k", 12, "candidates scored, from the first")
 	fs.Float64Var(&c.wRank, "w-rank", 1.0, "weight of the order of the dictionaries")
 	fs.Float64Var(&c.wUser, "w-user", 2.0, "weight of the confirmations of the user dictionary")
-	fs.DurationVar(&c.halfLife, "half-life", 30*24*time.Hour, "the bonus of a confirmation halves in this")
+	fs.IntVar(&c.halfLife, "half-life", 3000, "the bonus of a confirmation halves after this many confirmations of other words")
 	fs.Float64Var(&c.margin, "margin", 2.0, "the first is sure when its score exceeds the second's by this")
 	fs.StringVar(&c.pre, "pre", "olmo", `the pre-tokenizer of the model ("-" for that of the file)`)
 	fs.StringVar(&c.rightContext, "right-context", "auto", "whether the model uses the text after (auto: by the name, zenz-v3.2 and later)")

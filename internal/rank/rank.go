@@ -1,11 +1,12 @@
 // Package rank orders the candidates of a reading by the text before it.
 // Each candidate has a prior
 //
-//	prior = WUser·log(1+count)·2^(−age/HalfLife) − WRank·log(1+rank)
+//	prior = WUser·log(1+count)·2^(−since/HalfLife) − WRank·log(1+rank)
 //
 // where rank is its place in the dictionaries (0 for a word only the user
-// dictionary has), count how many times it was confirmed and age how long
-// ago last (no bonus for a word never confirmed). The candidates are in the
+// dictionary has), count how many times it was confirmed and since how
+// many confirmations (of any word) came after its last (no bonus for a word
+// never confirmed): the bonus fades with use, not while it is not used. The candidates are in the
 // order of their priors; the first TopK of them, with the text before, are
 // ordered by
 //
@@ -44,14 +45,14 @@ type Scorer interface {
 
 // Params are the settings of a Ranker.
 type Params struct {
-	TopK    int     // candidates scored (12)
-	WRank   float64 // weight of the order of the dictionaries (1.0)
-	WUser   float64 // weight of the confirmations (2.0)
-	// HalfLife halves the bonus of the confirmations (30 days).
-	HalfLife time.Duration
-	Now      func() time.Time
-	Margin  float64 // the first is sure when its score exceeds the second's by this (2.0)
-	MaxLeft int     // characters of the sentence used (40)
+	TopK  int     // candidates scored (12)
+	WRank float64 // weight of the order of the dictionaries (1.0)
+	WUser float64 // weight of the confirmations (2.0)
+	// HalfLife is how many confirmations of other words halve the bonus
+	// of one (3000).
+	HalfLife int
+	Margin   float64 // the first is sure when its score exceeds the second's by this (2.0)
+	MaxLeft  int     // characters of the sentence used (40)
 	// Always scores even without text before (neoskkd bench).
 	Always bool
 }
@@ -74,10 +75,7 @@ func New(s Scorer, p Params) *Ranker {
 		p.WUser = 2.0
 	}
 	if p.HalfLife <= 0 {
-		p.HalfLife = 30 * 24 * time.Hour
-	}
-	if p.Now == nil {
-		p.Now = time.Now
+		p.HalfLife = 3000
 	}
 	if p.Margin == 0 {
 		p.Margin = 2.0
@@ -103,9 +101,10 @@ type Source struct {
 	From From
 	// Rank is its place in the dictionaries (-1: not there).
 	Rank int
-	// Count is how many times it was confirmed, Last when.
+	// Count is how many times it was confirmed, Since how many
+	// confirmations came after the last.
 	Count int
-	Last  time.Time
+	Since int
 }
 
 // Ranked is a candidate in its new place.
@@ -184,14 +183,14 @@ func Merge(user []userdict.Learned, dict []jisyo.Candidate) []Source {
 	for _, u := range user {
 		if i, ok := at[u.Word]; ok {
 			s := &out[i]
-			s.From, s.Count, s.Last = FromUser, u.Count, u.Last
+			s.From, s.Count, s.Since = FromUser, u.Count, u.Since
 			if s.Annotation == "" {
 				s.Annotation = u.Annotation
 			}
 			continue
 		}
 		at[u.Word] = len(out)
-		out = append(out, Source{Candidate: u.Candidate, From: FromUser, Rank: -1, Count: u.Count, Last: u.Last})
+		out = append(out, Source{Candidate: u.Candidate, From: FromUser, Rank: -1, Count: u.Count, Since: u.Since})
 	}
 	return out
 }
@@ -203,8 +202,7 @@ func (r *Ranker) prior(c Source) float64 {
 		p -= r.p.WRank * math.Log1p(float64(c.Rank))
 	}
 	if c.Count > 0 {
-		age := max(r.p.Now().Sub(c.Last), 0)
-		p += r.p.WUser * math.Log1p(float64(c.Count)) * math.Exp2(-float64(age)/float64(r.p.HalfLife))
+		p += r.p.WUser * math.Log1p(float64(c.Count)) * math.Exp2(-float64(c.Since)/float64(r.p.HalfLife))
 	}
 	return p
 }

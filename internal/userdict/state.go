@@ -112,11 +112,14 @@ func (s *state) apply(op Op) bool {
 }
 
 // Learned is a candidate of the user dictionary: how many times it was
-// confirmed (on every device, after its latest deletion) and when last.
+// confirmed (on every device, after its latest deletion), when last, and
+// how many confirmations (of any candidate) came after that: its age in
+// use, which does not grow while the dictionary is not used.
 type Learned struct {
 	jisyo.Candidate
 	Count int
 	Last  time.Time
+	Since int
 }
 
 // Entry is a reading of the user dictionary.
@@ -128,6 +131,21 @@ type Entry struct {
 
 // entries are the readings of the state, by midashi ("おおi").
 func (s *state) entries() map[string]*Entry {
+	var all []Stamp
+	for _, c := range s.cells {
+		for st := range c.confirms {
+			all = append(all, st)
+		}
+	}
+	slices.SortFunc(all, Stamp.cmp)
+	// since is how many confirmations are after st.
+	since := func(st Stamp) int {
+		i, found := slices.BinarySearchFunc(all, st, Stamp.cmp)
+		if found {
+			i++
+		}
+		return len(all) - i
+	}
 	out := map[string]*Entry{}
 	for k, c := range s.cells {
 		if !c.live() {
@@ -138,7 +156,7 @@ func (s *state) entries() map[string]*Entry {
 			e = &Entry{Blocks: map[string][]Learned{}}
 			out[k.midashi] = e
 		}
-		l := Learned{jisyo.ParseCandidate(c.raw, strings.Contains(k.midashi, "#")), c.count(), time.Unix(0, c.last.T)}
+		l := Learned{jisyo.ParseCandidate(c.raw, strings.Contains(k.midashi, "#")), c.count(), time.Unix(0, c.last.T), since(c.last)}
 		if k.block == "" {
 			e.Candidates = append(e.Candidates, l)
 		} else {

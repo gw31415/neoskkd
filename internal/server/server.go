@@ -68,7 +68,7 @@ func (e *Engine) learned(client, midashi, okuri string) []userdict.Learned {
 	for _, b := range u.Blocks[okuri] {
 		for i := range out {
 			if out[i].Word == b.Word {
-				out[i].Count, out[i].Last = b.Count, b.Last
+				out[i].Count, out[i].Last, out[i].Since = b.Count, b.Last, b.Since
 			}
 		}
 	}

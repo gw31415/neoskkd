@@ -1,103 +1,188 @@
 # neoskkd
 
-SKK の変換候補を、カーソルの前の文脈に合わせて並べ替える辞書サーバー (試作)。候補は SKK 辞書 (myhugejisyo など) とユーザー辞書の語だけで、文章は生成しない。goda-skk.vim からは `neoskkdict` パッケージで使う。
+**文脈で候補を並べ替える SKK 辞書サーバー。**
+
+「教授の こうえん」なら講演、「薬が きく」なら効く。カーソルの前の文を変換モデルに読ませて、SKK 辞書の候補を並べ替えます。候補はあくまで SKK 辞書とユーザー辞書の語だけで、文章を生成することはありません。
 
 ```
-goda-skk ──neoskkdict──Unix ソケット (JSON 行)──▶ neoskkd ─┬─ SKK 辞書 (mmap、ハッシュ索引)
-                                                          ├─ ユーザー辞書 (確定の記録。goda のファイルは取り込んで空にする)
-                                                          └─ モデル: shuntelligence (既定) か zenz (llama.cpp)
+IME (goda-skk.vim など) ── EGDP (Unix ソケット + JSON 行) ──▶ neoskkd ─┬─ SKK 辞書 (myhugejisyo、SKK-JISYO.L …)
+                                                                      ├─ ユーザー辞書 (確定・削除の操作の記録)
+                                                                      └─ 変換モデル (shuntelligence / zenz)
 ```
 
-- 通信仕様: Extended goda-skk Dictionary Protocol (EGDP)、[docs/protocol.md](docs/protocol.md)
-- ユーザー辞書: [docs/userdict.md](docs/userdict.md)
-- モデル
-  - **shuntelligence** (既定): shunti IME の変換エンジン。エンジン (C++17、標準ライブラリだけ、MIT) を `third_party/shuntelligence` に同梱して cgo で一緒にビルドする。モデルとクリーン辞書は [shuntelligence Open v1](https://github.com/shuntilettuce/Japanese-IME-for-HarmonyOS-next/releases/tag/shuntelligence-open-v1) から取る (モデル MIT、辞書 MIT + Mozc の BSD-3-Clause / IPAdic)。
-  - **zenz** (任意): `-tags llama` を付けてビルドしたときだけ入る。llama.cpp (`third_party/llama.cpp`、b13005 に固定) を静的リンクする。
+## Features
 
-## ビルドと起動
+- [x] 文脈で候補を選ぶ: カーソルの前の文 (と、対応するモデルでは後ろの文) で候補を並べ替える
+- [x] 変換モデルを選べる: [shuntelligence](https://github.com/shuntilettuce/Japanese-IME-for-HarmonyOS-next) (既定、CPU で数ミリ秒) と [zenz](https://huggingface.co/Miwa-Keita) (llama.cpp)
+- [x] 送りありの変換: 打った送り仮名まで含めて評価する (「薬が きく」→ 効く)
+- [x] 学習した語を無条件に先頭にしない: 確定の回数と新しさを点数に足し、文脈と同じ土俵で比べる
+- [x] 学習は使った量で薄れる: 時間ではなく「その後にほかの語を何回確定したか」で半減する
+- [x] 補完: 読みの前方一致で見出しと候補を返す
+- [x] 大きな辞書を速く読む: mmap とハッシュ索引で 228 万見出しを 0.5 秒
+- [x] 開いた通信仕様 [EGDP](docs/protocol.md): 引く・補完・確定・登録・削除・一覧を JSON で
+- [x] goda-skk.vim のクライアント (`neoskkdict`)
+- [x] ユーザー辞書を操作の記録 (CRDT) として持つ: 端末ごとの操作をどの順で混ぜても同じ辞書になる
+- [ ] ユーザー辞書の CRDT 同期: 端末どうしで操作をやりとりするサーバー (操作の出し入れ `user_ops` / `user_apply` まではある)
+
+## 候補の点数
+
+読み $y$ の候補 $c$ ごとに、まず文脈を使わない事前の点数を付けます。
+
+$$
+\mathrm{prior}(c) = w_{\mathrm{user}} \log\left(1 + n_c\right) \cdot 2^{-s_c / H} - w_{\mathrm{rank}} \log\left(1 + r_c\right)
+$$
+
+文脈 $x$ (カーソルの前の今の文) があるときは、事前の点数の上位 $K$ 個にモデルの点数を足して並べ直します。
+
+$$
+\mathrm{score}(c \mid x) = \mathrm{lm}(c \mid x, y) + \mathrm{prior}(c)
+$$
+
+1 位と 2 位の差が $m$ 以上なら、1 位に自信がある (`sure`) と答えます。
+
+$$
+\mathrm{score}(c_1 \mid x) - \mathrm{score}(c_2 \mid x) \ge m
+$$
+
+| 記号 | 意味 | 既定 (オプション) |
+| --- | --- | --- |
+| $r_c$ | SKK 辞書の中の順位 (0 始まり)。ユーザー辞書にしか無い語は 0 | |
+| $n_c$ | 確定した回数 (全端末の合計、最後の削除より後) | |
+| $s_c$ | 最後に確定してから、ほかの語も含めて確定した回数 | |
+| $w_{\mathrm{rank}}$ | 辞書の順位の重み | 1.0 (`--w-rank`) |
+| $w_{\mathrm{user}}$ | 確定の重み | 2.0 (`--w-user`) |
+| $H$ | 確定の加点が半分になる回数 | 3000 (`--half-life`) |
+| $K$ | モデルで点数を付ける候補の数 | 12 (`--top-k`) |
+| $m$ | `sure` の差 | 2.0 (`--margin`) |
+
+$\mathrm{lm}$ はモデルごとに次のとおりです。
+
+- **shuntelligence:** 文脈付きで読みを変換した上位 40 経路のうち、候補と同じ表記の経路のコストを $-1/1000$ 倍したもの (`--scale`)。経路に無い候補は、いちばん悪い経路より 2 低い。
+- **zenz:** 候補の対数確率。
+
+たとえば 1 回確定した直後の語は $2 \log 2 \approx 1.39$ の加点です。文脈が無ければ辞書の 3 番目までの語は先頭に上がりますが、文脈があってモデルが別の語を強く推すときはモデルが勝ちます。
+
+## はじめかた
+
+C++17 のコンパイラと Go 1.26 以降が要ります。
 
 ```sh
-make                 # bin/neoskkd (shuntelligence)
-make models          # ~/.local/share/neoskkd にモデルと辞書 (SHA-256 を確かめる)
-bin/neoskkd --model ~/.local/share/neoskkd/shuntelligence-open-S9.bin \
-  --dict ~/.skk/SKK-JISYO.myhugejisyo.utf8 --take-user-dict goda=~/.skk/user-jisyo.utf8
-bin/neoskkd lookup --before 教授の こうえん   # 試す
+git clone https://github.com/gw31415/neoskkd && cd neoskkd
+make            # bin/neoskkd
+make models     # ~/.local/share/neoskkd に shuntelligence のモデルと辞書 (SHA-256 を確かめる)
 
-# zenz も使うとき
-git submodule update --init && make llama && make zenz
+bin/neoskkd --model ~/.local/share/neoskkd/shuntelligence-open-S9.bin \
+  --dict ~/.skk/SKK-JISYO.myhugejisyo.utf8
+```
+
+別の端末で引いてみます。
+
+```sh
+bin/neoskkd lookup --before 教授の こうえん
+bin/neoskkd lookup --before 薬が --okuri く きk
+```
+
+<details>
+<summary>zenz を使うとき</summary>
+
+```sh
+git submodule update --init && make llama && make zenz   # llama.cpp b13005 を静的リンク
 ZENZ=1 make models
 bin/neoskkd --backend zenz --model ~/.local/share/neoskkd/sweet-zenz-v1.2-small-Q8_0.gguf --dict ...
 ```
 
-shuntelligence は `--model` と同じフォルダの `kkc_lex_clean.bin`・`kkc_variants_clean.tsv` を使う (`--lex`・`--variants` で変えられる)。主なオプション: `--top-k` (12)、`--w-rank` (1.0)、`--margin` (2.0)、`--scale` (shuntelligence のコストを点数 1 にする量、1000)、`--socket`、`-v` (lookup ごとにログ。入力中の文が出る)。
+</details>
 
-## goda-skk から使う
+### おもなオプション
+
+| オプション | 内容 |
+| --- | --- |
+| `--dict PATH` | SKK 辞書 (くり返せる。前のものが優先) |
+| `--model PATH` | モデル。shuntelligence は同じフォルダの `kkc_lex_clean.bin` も使う |
+| `--backend shunti\|zenz` | モデルの種類 (既定 `shunti`) |
+| `--socket PATH` | ソケット (既定 `$XDG_RUNTIME_DIR/neoskkd.sock`) |
+| `--state DIR` | ユーザー辞書の記録の置き場所 (既定 `~/.local/state/neoskkd`) |
+| `--take-user-dict CLIENT=PATH` | 学習を送れない IME のファイルを取り込む (オプトイン、下を参照) |
+| `-v` | 引くたびにログを出す (入力中の文の末尾が出る) |
+
+## goda-skk.vim から使う
+
+goda-skk の設定モジュールで、neoskkd を唯一の辞書にします。
 
 ```go
 import "github.com/gw31415/neoskkd/neoskkdict"
 
-nd := neoskkdict.New(neoskkdict.Params{}) // ソケットは既定の場所。補完もこれ
+nd := neoskkdict.New(neoskkdict.Params{})
 p, err := engine.New(engine.Config{
 	Dictionaries:   []engine.Dictionary{engine.Prefer(nd)},
-	UserDictionary: "~/.skk/user-jisyo.utf8", // neoskkd の --take-user-dict goda=... と同じファイル
-	Keymaps: map[string]map[string]string{"henkan": {"X": "purgeCandidate"}},
+	UserDictionary: "/run/user/1000/goda-skk/user-jisyo.utf8", // --take-user-dict と同じファイル
+	Keymaps:        map[string]map[string]string{"henkan": {"X": "purgeCandidate"}},
 })
-...
-host.Main(neoskkdict.WithPurge(p, nd)) // engine.Main の代わり。X の削除を neoskkd にも届ける
+if err != nil {
+	log.Fatal(err)
+}
+host.Main(neoskkdict.WithPurge(p, nd)) // engine.Main の代わり
 ```
 
-- ユーザー辞書は neoskkd だけが持つ。ほかの IME は `learn`・`register`・`purge` を送る (EGDP、docs/protocol.md)。goda-skk.vim はそれを送れないので、neoskkd を `--take-user-dict goda=PATH` (オプトイン) で起動する。goda が学習してファイルに書くと、neoskkd がすぐ確定として記録し、ファイルを空の辞書に差し替える。goda は変換のたびにファイルを読み直すので、自分では何も先頭に置かず、neoskkd の並びがそのまま出る。
-- 学習した語は無条件に先頭にはならない。確定の回数と新しさの加点がモデルの点数・辞書順と同じ式で比べられる (docs/protocol.md の「候補の並び」)。
-- goda の `X` (候補の削除) はファイルに出てこない (goda は自分の辞書にある語しか消さない)。`neoskkdict.WithPurge` で包むと、削除の確認 ("Really purge? ...") に Yes と答えたときに neoskkd に `purge` を送る。使わない語は、ほかの語を確定するにつれて加点が薄れていく (既定 3000 回で半分)。
-- `engine.NoLearn` は付けない (返すのは辞書の語なので、確定したら学習されてよい)。
-- 300ms 以内に答えない・つながらないときは候補なしになる (つながらないときは 5 秒ごとにしか試さない)。ほかに辞書が無いと、ユーザー辞書に無い読みは単語登録になるので、neoskkd は常駐させておく。
+```sh
+neoskkd ... --take-user-dict goda=/run/user/1000/goda-skk/user-jisyo.utf8
+```
 
-## 例文ベンチ
+goda-skk.vim は確定を辞書に知らせる口を持たないので、次の 2 つで補います。
 
-`testdata/cases.tsv` (試作 zenzserv の 27 例文。行を足して増やせる) を流す:
+| 仕組み | すること |
+| --- | --- |
+| `--take-user-dict` | goda が書くユーザー辞書のファイルを neoskkd が取り込み、すぐ空にする。goda は自分で何も先頭に置かなくなる。受け渡しだけのファイルなので tmpfs などに置くとよい |
+| `neoskkdict.WithPurge` | `X` の削除の確認に Yes と答えたとき、neoskkd にも削除を送る |
+
+neoskkd が答えないとき (300ms) は候補なしになり、入力は待たされません。
+
+## ほかの IME から使う
+
+[EGDP](docs/protocol.md) を話せば、どの IME からでも使えます。確定・単語登録・削除をそのつど送れば、`--take-user-dict` は要りません。
+
+```json
+{"id": 1, "op": "lookup", "type": "nasi", "word": "こうえん", "before": "教授の", "client": "myime"}
+{"id": 2, "op": "learn", "type": "nasi", "word": "こうえん", "client": "myime", "candidate": {"text": "講演"}}
+```
+
+ユーザー辞書は `client` ごとに分かれます。仕組みは [docs/userdict.md](docs/userdict.md) にあります。
+
+## ベンチマーク
+
+27 の例文で、文脈から正しい候補を先頭に出せたかを数えます (`testdata/cases.tsv`、SKK-JISYO.L、x86 4 コア)。
+
+| モデル | サイズ | 正解 | sure (うち正解) | 中央値 | 最大 |
+| --- | --- | --- | --- | --- | --- |
+| 辞書の順のまま | | 11/27 | | | |
+| shuntelligence S9 (既定) | 8.3 MB | **21/27** | 15 (13) | **4 ms** | 31 ms |
+| shuntelligence M5 | 19.7 MB | 21/27 | 14 (14) | 8 ms | 52 ms |
+| shuntelligence XS6 | 2.7 MB | 16/27 | 8 (7) | 3 ms | 26 ms |
+| shuntelligence PureXS2 | 2.7 MB | 15/27 | 8 (8) | 1 ms | 25 ms |
+| sweet-zenz v1.2 small Q8_0 | | 21/27 | 13 (13) | 22 ms | 71 ms |
 
 ```sh
 bin/neoskkd bench --model ~/.local/share/neoskkd/shuntelligence-open-S9.bin --dict SKK-JISYO.L --repeat 3
 ```
 
-SKK-JISYO.L、クラウドの x86 CPU 4 コアで測った値 (2026-12-05):
-
-| モデル | 正解 | sure (うち正解) | 中央値 | 最大 |
-| --- | --- | --- | --- | --- |
-| 辞書の順のまま | 11/27 | | | |
-| shuntelligence S9 (8.3MB) | 21/27 | 15 (13) | 4ms | 31ms |
-| shuntelligence M5 (19.7MB) | 21/27 | 14 (14) | 8ms | 52ms |
-| shuntelligence XS6 (2.7MB) | 16/27 | 8 (7) | 3ms | 26ms |
-| shuntelligence PureXS2 (2.7MB) | 15/27 | 8 (8) | 1ms | 25ms |
-| sweet-zenz v1.2 small Q8_0 | 21/27 | 13 (13) | 22ms | 71ms |
-
-sure の閾値 (`--margin`、`--scale`) は 27 例文で仮に決めた値で、実際の記録 (M4) を見て決め直す。
-
-## テスト
+## 開発
 
 ```sh
-go test ./...                                   # モデル無しで動くもの
-NEOSKKD_SHUNTI=<Open v1 のファイルのフォルダ> NEOSKKD_JISYO_L=SKK-JISYO.L go test ./neoskkdict  # goda の engine から実際の neoskkd を引く
-NEOSKKD_MODEL=sweet-zenz.gguf go test -tags llama ./internal/zenz  # 試作 (llama-cpp-python 0.3.38) と対数確率が合うか
-NEOSKKD_HUGE=myhugejisyo go test -run Huge -v ./internal/jisyo     # 大きな辞書の読み込み時間
+go test ./...   # モデル無しで動くもの
+NEOSKKD_SHUNTI=~/.local/share/neoskkd NEOSKKD_JISYO_L=SKK-JISYO.L go test ./neoskkdict   # goda-skk から実際の neoskkd を引く
 ```
-
-`testdata/logprobs.json` は `scripts/reference_logprobs.py` で試作 zenzserv から作った。
-
-## 構成
 
 | パス | 中身 |
 | --- | --- |
-| `cmd/neoskkd` | サーバー・`bench`・`lookup` |
-| `protocol` | 通信の型 (cgo なし、クライアント用) |
-| `neoskkdict` | goda-skk.vim の辞書 (`OkuriDictionary`・`SureDictionary`) |
-| `internal/jisyo` | SKK-JISYO の読み込みと内部表現 (読みと送り・語と注釈・送り仮名ブロック・数値と Lisp を分けて持つ) |
-| `internal/userdict` | ユーザー辞書を確定・削除の操作の記録 (CRDT) として持つ。goda のファイルを取り込んで空にする |
-| `internal/rank` | 候補の並べ方 (事前の点数・モデル) と sure |
-| `internal/shunti` | shuntelligence のエンジンを呼ぶ |
-| `internal/zenz` | llama.cpp で zenz を呼ぶ (`-tags llama`) |
-| `internal/server` | Unix ソケットのサーバー |
+| `cmd/neoskkd` | サーバーと `lookup`・`bench` |
+| `protocol` | EGDP の型 (cgo なし) |
+| `neoskkdict` | goda-skk.vim のクライアント |
+| `internal/rank` | 候補の点数 |
+| `internal/userdict` | ユーザー辞書 (操作の記録) |
+| `internal/jisyo` | SKK 辞書の読み込み |
+| `internal/shunti`・`internal/zenz` | 変換モデル |
+| `internal/server` | ソケットのサーバー |
 
 ## ライセンス
 
-`third_party/shuntelligence` は MIT (shuntilettuce)、`third_party/llama.cpp` は MIT。モデルと辞書はリポジトリに含めない。
+同梱の [shuntelligence のエンジン](third_party/shuntelligence) と [llama.cpp](https://github.com/ggml-org/llama.cpp) は MIT です。モデルと辞書はリポジトリに含めず、`make models` で取ります (shuntelligence のモデルは MIT、変換用の辞書は MIT と Mozc の BSD-3-Clause / IPAdic)。

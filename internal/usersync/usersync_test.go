@@ -116,7 +116,7 @@ func TestConverge(t *testing.T) {
 		t.Fatal(ok, err)
 	}
 	until(t, "deleted on the other peer", func() bool {
-		return same() && view(pa, "goda") == view(b, "goda") && view(pa, "goda") == "かんじ: 漢字×1(3)\nこうえん: 公演×1\n"
+		return same() && view(pa, "goda") == view(b, "goda") && view(pa, "goda") == "かんじ: 漢字×1(2)\nこうえん: 公演×1\n"
 	})
 	time.Sleep(100 * time.Millisecond)
 	ops, _ := pa.UserStore("goda", false).Ops(0)

@@ -3,7 +3,7 @@
 // shuntelligence (the default) or zenz (built with the tag "llama"). It
 // serves the protocol of docs/protocol.md on a Unix socket.
 //
-//	neoskkd --lex kkc_lex_clean.bin --model shuntelligence-open-S9.bin --dict ~/.skk/SKK-JISYO.myhugejisyo.utf8 --user-dict ~/.skk/user-jisyo.utf8
+//	neoskkd --lex kkc_lex_clean.bin --model shuntelligence-open-S9.bin --dict ~/.skk/SKK-JISYO.myhugejisyo.utf8 [--take-user-dict goda=~/.skk/user-jisyo.utf8]
 //	neoskkd --backend zenz --model sweet-zenz-v1.2-small-Q8_0.gguf --dict ...
 //	neoskkd bench --lex L --model M --dict SKK-JISYO.L [--cases testdata/cases.tsv]
 //	neoskkd lookup [--socket S] [--okuri く] [--before 薬が] きk
@@ -179,7 +179,7 @@ func serve(args []string) error {
 	c.flags(fs)
 	socket := fs.String("socket", protocol.DefaultSocket(), "the Unix socket")
 	var users list
-	fs.Var(&users, "user-dict", "the client's user dictionary, taken and emptied (its confirmations kept as operations): PATH or CLIENT=PATH (repeat; ':euc-jp' after PATH for EUC-JP)")
+	fs.Var(&users, "take-user-dict", "opt in to take a client's own user dictionary file: what it learns there becomes operations, and the file is emptied, so the client puts nothing learned first (for a client that cannot send learn/purge): CLIENT=PATH (repeat; ':euc-jp' after PATH for EUC-JP)")
 	stateDir := fs.String("state", userdict.DefaultStateDir(), "where the operations of the user dictionaries and the name of this device are kept")
 	fs.Parse(args)
 
@@ -187,33 +187,28 @@ func serve(args []string) error {
 	if err != nil {
 		return err
 	}
-	e := &server.Engine{Dicts: ds, User: map[string]*userdict.Store{}, Verbose: c.verbose, Params: c.rankParams(false)}
+	e := &server.Engine{Dicts: ds, User: map[string]*userdict.Store{}, StateDir: *stateDir, Verbose: c.verbose, Params: c.rankParams(false)}
+	defer e.Close()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	for _, u := range users {
 		client, path, ok := strings.Cut(u, "=")
 		if !ok {
-			client, path = "", u
+			return fmt.Errorf("--take-user-dict %s: CLIENT=PATH", u)
 		}
 		enc := ""
 		if p, en, ok := strings.Cut(path, ":"); ok && (en == "euc-jp" || en == "utf-8") {
 			path, enc = p, en
 		}
-		name := client
-		if name == "" {
-			name = "default"
-		}
-		st, err := userdict.Open(userdict.Options{
-			Path: path, Encoding: enc,
-			Log:        filepath.Join(*stateDir, "userdict-"+name+".jsonl"),
-			DeviceFile: filepath.Join(*stateDir, "device"),
-		})
+		name := server.ClientName(client)
+		opt := e.UserOptions(name)
+		opt.Path, opt.Encoding = path, enc
+		st, err := userdict.Open(opt)
 		if err != nil {
 			return fmt.Errorf("user dictionary %s: %w", path, err)
 		}
-		defer st.Close()
 		go st.Watch(ctx)
-		e.User[client] = st
+		e.User[name] = st
 	}
 	l, err := server.Listen(*socket)
 	if err != nil {

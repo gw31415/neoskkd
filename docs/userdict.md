@@ -1,6 +1,8 @@
 # ユーザー辞書
 
-ユーザー辞書は **neoskkd だけが持つ**。中身は「候補の確定・削除の操作の記録」で、学習した語は並びの点数の一要素になる (無条件に先頭にはしない)。goda-skk.vim には手を入れず、goda が書くファイルを取り込んで、すぐ空の辞書に差し替える。
+ユーザー辞書は **neoskkd だけが持つ**。中身は「候補の確定・削除の操作の記録」で、学習した語は並びの点数の一要素になる (無条件に先頭にはしない)。クライアントごと (`client`) に 1 つあり、`~/.local/state/neoskkd/userdict-<client>.jsonl` に記録する。
+
+IME は確定・単語登録・削除を `learn`・`register`・`purge` で neoskkd に知らせる ([protocol.md](protocol.md))。それを送れない goda-skk.vim のためだけに、オプトインで goda が書くファイルを取り込んで、すぐ空の辞書に差し替える (`--take-user-dict goda=PATH`、下の図)。
 
 ```
 goda ──学習して書く──▶ user-jisyo.utf8 ──取り込む──▶ 操作 ──▶ 記録 (~/.local/state/neoskkd/userdict-goda.jsonl)
@@ -8,13 +10,13 @@ goda ──学習して書く──▶ user-jisyo.utf8 ──取り込む──�
   └── 変換ごとに読み直す ◀── 空の辞書に差し替える                  └── user_apply (ほかの端末)
 ```
 
-## goda のファイルの取り込み
+## goda のファイルの取り込み (`--take-user-dict`)
 
 - goda は確定・補完の確定・単語登録のたびに、自分のユーザー辞書をファイルに書く (一時ファイルから rename)。neoskkd はそれを fsnotify で見て (取りこぼし用に 5 秒ごとにも見る)、中身を確定の操作にし、ファイルを節の見出しだけの空の辞書に差し替える。
 - goda は変換や補完のたびにファイルの更新時刻を見て読み直すので、自分のユーザー辞書はいつも空。だから goda が学習した語を先頭に固定することがなく、neoskkd の並びがそのまま出る。
 - goda が書くのは、空の辞書を読んだあとに学習した読みだけなので、ファイルにある読みの候補はすべて新しい確定として数える (送りありはブロックの候補も)。goda が空の辞書を読む前にもう一度書いたとき (数ミリ秒の間) は、前の確定が二重に数えられることがある。
 - ファイルを消すのではなく空にするのは、goda がファイルの無いときは読み直さず、メモリの中身を使い続けるから。
-- goda の `X` (候補の削除) は届かない。goda は自分の辞書にある語しか消さず、空の辞書では何も書かないのと同じになる。必要になったら goda-skk.vim に学習・削除を辞書に知らせる口を足す PR を出す。
+- goda の `X` (候補の削除) はファイルに出てこない。goda は自分の辞書にある語しか消さず、空の辞書では何も書かないのと同じになる。goda の設定で `neoskkdict.WithPurge` を使うと、削除の確認に Yes と答えたときに `purge` を送る (goda には設定から関数を足す口が無いので、確認の問い合わせ "Really purge? WORD /CANDIDATE/" を取り次いで読む)。
 
 ## 状態 (CRDT)
 
@@ -40,7 +42,7 @@ score = モデルの点数 + prior   (文脈があるとき、上位 k 個)
 ## 使い方
 
 ```sh
-neoskkd --user-dict goda=~/.skk/user-jisyo.utf8 [--state ~/.local/state/neoskkd] ...
+neoskkd [--state ~/.local/state/neoskkd] [--take-user-dict goda=~/.skk/user-jisyo.utf8] ...
 ```
 
-goda の `UserDictionary` は同じファイルにする。`:euc-jp` を付けると EUC-JP のファイルも読む。
+`--take-user-dict` を付けたときは、goda の `UserDictionary` を同じファイルにする。`:euc-jp` を付けると EUC-JP のファイルも読む。付けないクライアントのユーザー辞書は、最初の `learn` などで作られる。

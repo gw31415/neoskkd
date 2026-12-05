@@ -22,6 +22,8 @@ const (
 	FeatureAfter      = "after"      // after, with a model that learned it
 	FeatureComplete   = "complete"   // op complete
 	FeatureUserOps    = "user_ops"   // ops user_ops and user_apply
+	FeatureLearn      = "learn"      // ops learn, register and purge
+	FeatureUserList   = "user_list"  // op user_list
 )
 
 // Ops.
@@ -33,6 +35,15 @@ const (
 	OpUserOps = "user_ops"
 	// OpUserApply merges operations (of other devices) into it.
 	OpUserApply = "user_apply"
+	// OpLearn: the client confirmed a candidate of a reading (a
+	// conversion, a completion).
+	OpLearn = "learn"
+	// OpRegister: the user registered a word for a reading.
+	OpRegister = "register"
+	// OpPurge: the user removed a candidate from the user dictionary.
+	OpPurge = "purge"
+	// OpUserList gives the readings of the user dictionary.
+	OpUserList = "user_list"
 )
 
 // Types of a reading.
@@ -55,8 +66,13 @@ type Request struct {
 	Client string `json:"client,omitempty"`
 	N      int    `json:"n,omitempty"`
 
-	// complete
+	// complete, user_list
 	Prefix string `json:"prefix,omitempty"`
+
+	// learn, register, purge (with type, word, okuri, client): the
+	// candidate, as lookup gives it (text and annotation; kind is not
+	// needed). For purge, only text counts.
+	Candidate *Candidate `json:"candidate,omitempty"`
 
 	// user_ops, user_apply (with client)
 	Since int64           `json:"since,omitempty"`
@@ -85,10 +101,14 @@ type Candidate struct {
 	Kind       string   `json:"kind"`
 	From       string   `json:"from"`
 	Score      *float64 `json:"score,omitempty"`
+	// Count is how many times it was confirmed, of user_list.
+	Count int `json:"count,omitempty"`
 }
 
-// Entry is a reading without okurigana and its candidates, of complete.
+// Entry is a reading and its candidates: of complete (without okurigana),
+// of user_list (with type).
 type Entry struct {
+	Type       string      `json:"type,omitempty"`
 	Word       string      `json:"word"`
 	Candidates []Candidate `json:"candidates"`
 }
@@ -103,7 +123,7 @@ type Response struct {
 	Sure       bool        `json:"sure,omitempty"`
 	Ms         float64     `json:"ms,omitempty"`
 
-	// complete
+	// complete, user_list
 	Entries []Entry `json:"entries,omitempty"`
 
 	// user_ops: the operations (docs/protocol.md); device: this server's

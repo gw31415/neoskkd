@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -46,7 +47,7 @@ func engine(t *testing.T) *Engine {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { u.Close() })
-	return &Engine{Dicts: jisyo.Dicts{d}, User: map[string]*userdict.Store{"": u}}
+	return &Engine{Dicts: jisyo.Dicts{d}, User: map[string]*userdict.Store{"default": u}, StateDir: dir}
 }
 
 func TestLookup(t *testing.T) {
@@ -140,5 +141,66 @@ func TestComplete(t *testing.T) {
 	}
 	if r := e.Handle(protocol.Request{ID: 2, Op: "complete", Prefix: "こうえん"}); len(r.Entries) != 0 {
 		t.Errorf("the prefix itself: %+v", r)
+	}
+}
+
+func TestLearn(t *testing.T) {
+	e := engine(t)
+	defer e.Close()
+	ask := func(r protocol.Request) protocol.Response {
+		t.Helper()
+		resp := e.Handle(r)
+		if resp.Error != "" {
+			t.Fatalf("%+v: %s", r, resp.Error)
+		}
+		return resp
+	}
+	order := func(client string) string {
+		t.Helper()
+		r := ask(protocol.Request{Op: "lookup", Type: "nasi", Word: "こうえん", Client: client})
+		var ws []string
+		for _, c := range r.Candidates {
+			ws = append(ws, c.Text)
+		}
+		return strings.Join(ws, " ")
+	}
+	// A client of its own (no file taken): its user dictionary is opened
+	// when it first learns.
+	if r := e.Handle(protocol.Request{Op: "user_list", Client: "macskk"}); r.Error != "" || len(r.Entries) != 0 {
+		t.Errorf("%+v", r)
+	}
+	ask(protocol.Request{Op: "learn", Type: "nasi", Word: "こうえん", Client: "macskk", Candidate: &protocol.Candidate{Text: "講演", Annotation: "lecture"}})
+	if got := order("macskk"); !strings.HasPrefix(got, "講演 公園") {
+		t.Errorf("learned: %s", got)
+	}
+	ask(protocol.Request{Op: "register", Type: "nasi", Word: "こうえん", Client: "macskk", Candidate: &protocol.Candidate{Text: "好園"}})
+	ask(protocol.Request{Op: "learn", Type: "ari", Word: "きk", Okuri: "く", Client: "macskk", Candidate: &protocol.Candidate{Text: "聞"}})
+	r := ask(protocol.Request{Op: "user_list", Client: "macskk"})
+	if len(r.Entries) != 2 || r.Entries[0].Word != "きk" || r.Entries[0].Type != "ari" || r.Entries[1].Candidates[0].Text != "好園" || r.Entries[1].Candidates[1].Count != 1 {
+		t.Errorf("%+v", r.Entries)
+	}
+	if e.User["macskk"] == nil {
+		t.Fatal("not opened")
+	}
+	if ue, _ := e.User["macskk"].Lookup("きk"); len(ue.Blocks["く"]) != 1 {
+		t.Errorf("block: %+v", ue)
+	}
+	// Purge: from the user dictionary (the dictionaries keep theirs).
+	ask(protocol.Request{Op: "purge", Type: "nasi", Word: "こうえん", Client: "macskk", Candidate: &protocol.Candidate{Text: "好園"}})
+	ask(protocol.Request{Op: "purge", Type: "nasi", Word: "こうえん", Client: "macskk", Candidate: &protocol.Candidate{Text: "講演"}})
+	if got := order("macskk"); strings.Contains(got, "好園") || !strings.HasPrefix(got, "公園") {
+		t.Errorf("purged: %s", got)
+	}
+	// The default client is apart.
+	if got := order(""); !strings.HasPrefix(got, "公演") {
+		t.Errorf("default: %s", got)
+	}
+	for _, bad := range []protocol.Request{
+		{Op: "learn", Word: "こうえん"},
+		{Op: "learn", Type: "ari", Word: "きく", Candidate: &protocol.Candidate{Text: "聞"}},
+	} {
+		if r := e.Handle(bad); r.Error == "" {
+			t.Errorf("%+v: no error", bad)
+		}
 	}
 }

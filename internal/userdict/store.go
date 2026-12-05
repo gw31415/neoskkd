@@ -14,6 +14,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -25,7 +26,9 @@ import (
 
 // Options of a store.
 type Options struct {
-	// Path is the client's file (~/.skk/user-jisyo.utf8).
+	// Path is the client's file (~/.skk/user-jisyo.utf8) to take: what the
+	// client learns in it becomes operations, and it is emptied. "": none,
+	// the client tells the server (Learn, Purge).
 	Path string
 	// Encoding of the file: "utf-8" (default) or "euc-jp".
 	Encoding string
@@ -164,6 +167,10 @@ func hash(b []byte) string {
 func (s *Store) Sync() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.opt.Path == "" {
+		s.entries = s.st.entries()
+		return nil
+	}
 	b, err := os.ReadFile(s.opt.Path)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
@@ -223,6 +230,70 @@ func (s *Store) write(v *view) error {
 	return nil
 }
 
+// Learn records a confirmation of the candidate raw (as SKK-JISYO writes
+// it, "講演;lecture") of midashi ("おおi" with ari): a conversion, a
+// completion or a registration. okuri is the okurigana typed ("い"),
+// which confirms raw in its block too.
+func (s *Store) Learn(ari bool, midashi, okuri, raw string) error {
+	if midashi == "" || raw == "" {
+		return errors.New("no reading or candidate")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	w := Word(raw)
+	var ops []Op
+	if r := []rune(okuri); ari && len(r) > 0 {
+		ops = append(ops, Op{Kind: Confirm, Ari: ari, Midashi: midashi, Block: string(r[0]), Word: w, Raw: raw, Stamp: s.stamp()})
+	}
+	ops = append(ops, Op{Kind: Confirm, Ari: ari, Midashi: midashi, Word: w, Raw: raw, Stamp: s.stamp()})
+	return s.applyOwn(ops)
+}
+
+// Purge deletes the candidate word of midashi, in its blocks too. It
+// reports whether the user dictionary had it.
+func (s *Store) Purge(ari bool, midashi, word string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var ops []Op
+	for k, c := range s.st.cells {
+		if k.ari == ari && k.midashi == midashi && k.word == word && c.live() {
+			ops = append(ops, Op{Kind: Delete, Ari: ari, Midashi: midashi, Block: k.block, Word: word, Stamp: s.stamp()})
+		}
+	}
+	if len(ops) == 0 {
+		return false, nil
+	}
+	return true, s.applyOwn(ops)
+}
+
+func (s *Store) applyOwn(ops []Op) error {
+	for _, op := range ops {
+		s.st.apply(op)
+	}
+	if err := s.record(ops); err != nil {
+		return err
+	}
+	s.entries = s.st.entries()
+	return nil
+}
+
+// List gives the readings that start with prefix, by reading.
+func (s *Store) List(prefix string) []string {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []string
+	for k := range s.entries {
+		if strings.HasPrefix(k, prefix) {
+			out = append(out, k)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
 // Apply merges operations of other devices.
 func (s *Store) Apply(ops []Op) error {
 	s.mu.Lock()
@@ -274,6 +345,9 @@ func (s *Store) Device() string { return s.opt.Device }
 // Watch syncs when the file changes, until ctx is done: by the
 // notifications of the system, and every few seconds in case one is lost.
 func (s *Store) Watch(ctx context.Context) {
+	if s.opt.Path == "" {
+		return
+	}
 	w, err := fsnotify.NewWatcher()
 	if err == nil {
 		// The directory: the client replaces the file (a rename).

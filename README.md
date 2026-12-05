@@ -20,7 +20,7 @@ goda-skk ──neoskkdict──Unix ソケット (JSON 行)──▶ neoskkd ─
 make                 # bin/neoskkd (shuntelligence)
 make models          # ~/.local/share/neoskkd にモデルと辞書 (SHA-256 を確かめる)
 bin/neoskkd --model ~/.local/share/neoskkd/shuntelligence-open-S9.bin \
-  --dict ~/.skk/SKK-JISYO.myhugejisyo.utf8 --user-dict goda=~/.skk/user-jisyo.utf8
+  --dict ~/.skk/SKK-JISYO.myhugejisyo.utf8 --take-user-dict goda=~/.skk/user-jisyo.utf8
 bin/neoskkd lookup --before 教授の こうえん   # 試す
 
 # zenz も使うとき
@@ -36,15 +36,19 @@ shuntelligence は `--model` と同じフォルダの `kkc_lex_clean.bin`・`kkc
 ```go
 import "github.com/gw31415/neoskkd/neoskkdict"
 
-Dictionaries: []engine.Dictionary{
-	engine.Prefer(neoskkdict.New(neoskkdict.Params{})), // ソケットは既定の場所。補完もこれ
-},
-UserDictionary: "~/.skk/user-jisyo.utf8", // neoskkd の --user-dict と同じファイル
+nd := neoskkdict.New(neoskkdict.Params{}) // ソケットは既定の場所。補完もこれ
+p, err := engine.New(engine.Config{
+	Dictionaries:   []engine.Dictionary{engine.Prefer(nd)},
+	UserDictionary: "~/.skk/user-jisyo.utf8", // neoskkd の --take-user-dict goda=... と同じファイル
+	Keymaps: map[string]map[string]string{"henkan": {"X": "purgeCandidate"}},
+})
+...
+host.Main(neoskkdict.WithPurge(p, nd)) // engine.Main の代わり。X の削除を neoskkd にも届ける
 ```
 
-- ユーザー辞書は neoskkd だけが持つ。goda が学習してファイルに書くと、neoskkd がすぐ確定として記録し、ファイルを空の辞書に差し替える。goda は変換のたびにファイルを読み直すので、自分では何も先頭に置かず、neoskkd の並びがそのまま出る。
+- ユーザー辞書は neoskkd だけが持つ。ほかの IME は `learn`・`register`・`purge` を送る (docs/protocol.md)。goda-skk.vim はそれを送れないので、neoskkd を `--take-user-dict goda=PATH` (オプトイン) で起動する。goda が学習してファイルに書くと、neoskkd がすぐ確定として記録し、ファイルを空の辞書に差し替える。goda は変換のたびにファイルを読み直すので、自分では何も先頭に置かず、neoskkd の並びがそのまま出る。
 - 学習した語は無条件に先頭にはならない。確定の回数と新しさの加点がモデルの点数・辞書順と同じ式で比べられる (docs/protocol.md の「候補の並び」)。
-- goda の `X` (候補の削除) は neoskkd に届かない (goda は自分の辞書にある語しか消さない)。使わない語は、ほかの語を確定するにつれて加点が薄れていく (既定 3000 回で半分)。
+- goda の `X` (候補の削除) はファイルに出てこない (goda は自分の辞書にある語しか消さない)。`neoskkdict.WithPurge` で包むと、削除の確認 ("Really purge? ...") に Yes と答えたときに neoskkd に `purge` を送る。使わない語は、ほかの語を確定するにつれて加点が薄れていく (既定 3000 回で半分)。
 - `engine.NoLearn` は付けない (返すのは辞書の語なので、確定したら学習されてよい)。
 - 300ms 以内に答えない・つながらないときは候補なしになる (つながらないときは 5 秒ごとにしか試さない)。ほかに辞書が無いと、ユーザー辞書に無い読みは単語登録になるので、neoskkd は常駐させておく。
 

@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/Shougo/goda-skk.vim/engine"
+	"github.com/gw31415/neoskkd/internal/jisyo"
 	"github.com/gw31415/neoskkd/protocol"
 )
 
@@ -143,6 +144,49 @@ func (d *Dictionary) Complete(ctx context.Context, prefix string) ([]engine.Entr
 		out = append(out, ent)
 	}
 	return out, nil
+}
+
+// Learn tells the server that candidate (as goda writes it, "講演;lecture")
+// of word was confirmed: with typ engine.OkuriAri, word is "おおi" and okuri
+// the okurigana typed ("い").
+func (d *Dictionary) Learn(ctx context.Context, typ engine.HenkanType, word, okuri, candidate string) error {
+	return d.userOp(ctx, protocol.OpLearn, typ, word, okuri, candidate)
+}
+
+// Register tells the server that the user registered candidate for word.
+func (d *Dictionary) Register(ctx context.Context, typ engine.HenkanType, word, okuri, candidate string) error {
+	return d.userOp(ctx, protocol.OpRegister, typ, word, okuri, candidate)
+}
+
+// Purge removes candidate of word from the user dictionary of the server.
+func (d *Dictionary) Purge(ctx context.Context, typ engine.HenkanType, word, candidate string) error {
+	return d.userOp(ctx, protocol.OpPurge, typ, word, "", candidate)
+}
+
+func (d *Dictionary) userOp(ctx context.Context, op string, typ engine.HenkanType, word, okuri, candidate string) error {
+	c := Parse(candidate)
+	req := protocol.Request{Op: op, Type: protocol.TypeNasi, Word: word, Client: d.p.Client, Candidate: &c}
+	if typ == engine.OkuriAri {
+		req.Type, req.Okuri = protocol.TypeAri, okuri
+	}
+	resp, err := d.Ask(ctx, req)
+	if err != nil {
+		return err
+	}
+	if resp == nil {
+		return errors.New("neoskkd: no answer")
+	}
+	if resp.Error != "" {
+		return fmt.Errorf("neoskkd: %s", resp.Error)
+	}
+	return nil
+}
+
+// Parse is a candidate as goda writes it ("講演;lecture", "(concat \"a\\057b\")")
+// as the protocol has it.
+func Parse(s string) protocol.Candidate {
+	c := jisyo.ParseCandidate(s, false)
+	return protocol.Candidate{Text: c.Word, Annotation: c.Annotation, Kind: string(c.Kind)}
 }
 
 // Health asks the server for its state.

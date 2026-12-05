@@ -19,13 +19,13 @@ neoskkd とクライアント (goda-skk 用の `neoskkdict` など) は、Unix �
 | フィールド | 型 | 内容 |
 | --- | --- | --- |
 | `id` | 整数 | 応答に同じ値が付く。クライアントが決める |
-| `op` | 文字列 | `"lookup"`、`"complete"`、`"health"` |
+| `op` | 文字列 | `"lookup"`、`"complete"`、`"health"`、ユーザー辞書の `"learn"`・`"register"`・`"purge"`・`"user_list"`・`"user_ops"`・`"user_apply"` |
 | `type` | 文字列 | `"nasi"` (送りなし、既定) か `"ari"` (送りあり) |
 | `word` | 文字列 | SKK の見出し。送りありは送り仮名の子音で終わる (`"おおi"`、`"きk"`)。数を含む読みは `#` の形 (`"#かい"`) でもよい |
 | `okuri` | 文字列 | 送りありのとき、打った送り仮名 (`"く"`)。分からなければ省く (その行のかなをすべて試す) |
 | `before` | 文字列 | 読みの前の文字列。goda が渡すものをそのまま送る。文の切り出し (直前の `。．！？!?` と改行より後ろ、最大 40 字) は neoskkd が行う |
 | `after` | 文字列 | 読みの後ろの文字列 (任意)。後ろの文脈を学んだモデル (shuntelligence の S9・M5・XS6、zenz-v3.2 以降) のときだけ使う |
-| `client` | 文字列 | `"goda"`、`"ddskk"` など。neoskkd はこれでユーザー辞書を選ぶ (`--user-dict goda=PATH`)。無い名前・省略は既定のユーザー辞書 |
+| `client` | 文字列 | `"goda"`、`"macskk"` など (英数字と `_` `-`)。neoskkd はクライアントごとにユーザー辞書を持ち、これで選ぶ。省略・それ以外の文字を含む名前は `"default"` |
 | `n` | 整数 | 返す候補の数の上限。0 か省略ですべて |
 
 ## 応答
@@ -85,7 +85,52 @@ goda-skk では `engine.Prefer` で包むと、sure のときだけ 1 位が前�
 - 各見出しの候補は lookup の 1 と同じ順 (事前の点数の順) で、`score` は付けない。
 - 起動直後、見出しの整列 (myhugejisyo で数秒) が終わるまでは、最初の complete がそれを待つ。
 
-## ユーザー辞書の操作 (user_ops / user_apply)
+## ユーザー辞書を変える (learn / register / purge)
+
+クライアント (IME) は、確定・単語登録・候補の削除をそのつど neoskkd に知らせる。ユーザー辞書は neoskkd だけが持ち、クライアントは自分のユーザー辞書を持たない (持つと、学習した語を無条件に先頭に置くことになる)。学習した語は lookup の並びで加点されるだけで、文脈によっては後ろに回る ([候補の並び](#候補の並び))。
+
+```json
+{"id": 11, "op": "learn", "type": "ari", "word": "きk", "okuri": "く", "client": "macskk", "candidate": {"text": "効"}}
+{"id": 12, "op": "register", "type": "nasi", "word": "ねおすっく", "client": "macskk", "candidate": {"text": "neoskkd", "annotation": "辞書サーバー"}}
+{"id": 13, "op": "purge", "type": "nasi", "word": "こうえん", "client": "macskk", "candidate": {"text": "公演"}}
+```
+
+```json
+{"id": 11}
+```
+
+| op | いつ送るか | neoskkd がすること |
+| --- | --- | --- |
+| `learn` | 変換・補完の候補を確定したとき (次の候補に進んだだけのときは送らない) | その候補の確定を 1 回記録する。`okuri` があれば、その送り仮名のブロック (`[く/効/]`) にも記録する |
+| `register` | 単語登録したとき | `learn` と同じく確定を記録する (辞書に無い語でも候補になる)。登録と確定を見分けたい将来のために op を分けている |
+| `purge` | 候補をユーザー辞書から消したとき | その語の確定を、送り仮名のブロックのものも含めて消す。システム辞書の候補は消えない (順位の加点が無くなるだけ) |
+
+- フィールドは lookup と同じ意味 (`type`・`word`・`okuri`・`client`)。`candidate` は lookup の応答の候補と同じ形で、`text` は必須、`annotation` は任意、`kind` は省略で `"word"`。`purge` は `text` だけを見る。
+- 応答は `{"id": N}`、失敗したときは `error` (読みや候補が無い、`type` が `ari` なのに子音で終わらない など)。
+- 送りありの `word` は送り仮名の子音で終わる見出し (`"きk"`)、`candidate.text` は語幹 (`"効"`)。lookup の応答と同じ。
+- 数値変換の候補はテンプレートのまま送る (`{"word": "#かい", "candidate": {"text": "第#1回", "kind": "numeric"}}`)。
+- 文脈 (`before`) は付けなくてよい。付けても今は使わない。
+
+## ユーザー辞書を見る (user_list)
+
+```json
+{"id": 14, "op": "user_list", "client": "macskk", "prefix": "こう", "n": 100}
+```
+
+```json
+{"id": 14, "entries": [
+  {"type": "nasi", "word": "こうえん", "candidates": [{"text": "講演", "annotation": "lecture", "kind": "word", "from": "user", "count": 3}]}
+ ]}
+```
+
+- `prefix` で始まる見出しを、見出しの順に `n` 個 (省略ですべて) 返す。送りありも含み、`type` で分かる。
+- 候補は最後に確定した順で、`count` は確定の回数 (全端末の合計、最後の削除より後)。辞書の管理画面や書き出しに使う。
+
+## クライアントのファイルを取り込む (オプトイン)
+
+`learn` などを送れないクライアント (今の goda-skk.vim) のために、そのクライアントが自分で書くユーザー辞書のファイルを neoskkd が取り込める。**既定では取り込まない。** neoskkd を `--take-user-dict CLIENT=PATH` で起動したときだけ、PATH に書かれた学習を `learn` として記録し、ファイルを空の辞書に差し替える ([userdict.md](userdict.md))。
+
+## ユーザー辞書の同期 (user_ops / user_apply)
 
 neoskkd はユーザー辞書を「候補の確定・削除の操作の記録」として持つ ([userdict.md](userdict.md))。端末どうしの同期 (CRDT サーバー) はこの 2 つで操作をやりとりする。`client` でユーザー辞書を選ぶのは lookup と同じ。
 
@@ -118,7 +163,7 @@ neoskkd はユーザー辞書を「候補の確定・削除の操作の記録」
 ```
 
 ```json
-{"id": 1, "ready": true, "version": 1, "features": ["lookup", "okuri", "annotation", "client", "after", "complete", "user_ops"],
+{"id": 1, "ready": true, "version": 1, "features": ["lookup", "okuri", "annotation", "client", "after", "complete", "user_ops", "learn", "user_list"],
  "model": "shuntelligence-open-S9", "dicts": ["/home/me/.skk/SKK-JISYO.myhugejisyo.utf8"]}
 ```
 

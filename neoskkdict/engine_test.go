@@ -30,6 +30,7 @@ import (
 type vim struct {
 	t       *testing.T
 	p       *engine.Plugin
+	handle  sdk.Handler
 	line    string
 	on      bool
 	confirm int64 // the answer of confirm()
@@ -61,7 +62,7 @@ func newVimUser(t *testing.T, user string, dicts ...engine.Dictionary) *vim {
 	if err != nil {
 		t.Fatal(err)
 	}
-	v := &vim{t: t, p: p}
+	v := &vim{t: t, p: p, handle: p.Handlers()["handle"]}
 	v.call("enable")
 	return v
 }
@@ -72,7 +73,7 @@ func (v *vim) call(fn string, keys ...string) engine.Result {
 		keys = []string{}
 	}
 	st := engine.Status{Mode: "i", PrevInput: v.line, Bufnr: 1, Lnum: 1, Selected: -1}
-	r, err := v.p.Handlers()["handle"](context.Background(), v, []any{fn, keys, st, v.on})
+	r, err := v.handle(context.Background(), v, []any{fn, keys, st, v.on})
 	if err != nil {
 		v.t.Fatal(err)
 	}
@@ -209,7 +210,7 @@ func TestEngine(t *testing.T) {
 func TestEngineUserDict(t *testing.T) {
 	tmp := t.TempDir()
 	user := filepath.Join(tmp, "user-jisyo")
-	socket, _ := startServer(t, "--user-dict", user, "--state", filepath.Join(tmp, "state"))
+	socket, _ := startServer(t, "--take-user-dict", "goda="+user, "--state", filepath.Join(tmp, "state"))
 	nd := neoskkdict.New(neoskkdict.Params{Socket: socket})
 	ctx := context.Background()
 	// ops waits until neoskkd has the operations after since ("kind
@@ -219,7 +220,7 @@ func TestEngineUserDict(t *testing.T) {
 		var got []userdict.Op
 		var file []byte
 		for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
-			r, err := nd.Ask(ctx, protocol.Request{Op: protocol.OpUserOps, Since: since})
+			r, err := nd.Ask(ctx, protocol.Request{Op: protocol.OpUserOps, Since: since, Client: "goda"})
 			if err != nil || r == nil || r.Error != "" {
 				t.Fatalf("user_ops: %+v %v", r, err)
 			}
@@ -261,16 +262,37 @@ func TestEngineUserDict(t *testing.T) {
 	// A completion confirmed.
 	v.p.CompleteDone(ctx, v, engine.OkuriNasi, "こうえんかい", "講演会", "講演会")
 	since = ops(since, "confirm こうえんかい:講演会")
+	// X: goda purges in its own (empty) dictionary only; WithPurge tells
+	// neoskkd too.
+	v.handle = neoskkdict.WithPurge(v.p, nd).Handlers()["handle"]
+	v.line, v.confirm = "", 1
+	v.typ("Kouenn X")
+	pr, perr := nd.Ask(ctx, protocol.Request{Op: protocol.OpUserOps, Since: since, Client: "goda"})
+	var purged []userdict.Op
+	if perr == nil {
+		json.Unmarshal(pr.Ops, &purged)
+	}
+	if len(purged) != 1 || purged[0].Kind != userdict.Delete || purged[0].Word != "公演" {
+		t.Fatalf("purge: %+v %v", purged, perr)
+	}
+	since = purged[0].T
+	v.line = ""
+	v.typ("Kouenn <c-j>")
+	// 公演 is gone; 講演, learned after "教授の", comes up.
+	if v.line != "講演" {
+		t.Errorf("after the purge: %q", v.line)
+	}
+	since = ops(since, "confirm こうえん:講演")
 	// Another device confirms 公園 many times: neoskkd has it.
 	var remote []userdict.Op
 	for i := range 5 {
 		remote = append(remote, userdict.Op{Kind: userdict.Confirm, Midashi: "こうえん", Word: "公園", Raw: "公園", Stamp: userdict.Stamp{T: since + 1 + int64(i), Dev: "remote"}})
 	}
 	b, _ := json.Marshal(remote)
-	if r, err := nd.Ask(ctx, protocol.Request{Op: protocol.OpUserApply, Ops: b}); err != nil || r.Error != "" {
+	if r, err := nd.Ask(ctx, protocol.Request{Op: protocol.OpUserApply, Ops: b, Client: "goda"}); err != nil || r.Error != "" {
 		t.Fatalf("user_apply: %+v %v", r, err)
 	}
-	r, err := nd.Ask(ctx, protocol.Request{Op: protocol.OpLookup, Type: protocol.TypeNasi, Word: "こうえん"})
+	r, err := nd.Ask(ctx, protocol.Request{Op: protocol.OpLookup, Type: protocol.TypeNasi, Word: "こうえん", Client: "goda"})
 	if err != nil || len(r.Candidates) == 0 || r.Candidates[0].Text != "公園" || r.Candidates[0].From != "user" {
 		t.Errorf("remote: %+v %v", r, err)
 	}

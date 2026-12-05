@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -28,8 +29,14 @@ import (
 // Engine looks readings up and orders their candidates.
 type Engine struct {
 	Dicts jisyo.Dicts
-	// User is the user dictionary by client ("" for the default).
+	// User is the user dictionary by client (default: "default"): those
+	// opened (taking a file), the others opened in StateDir when a client
+	// first learns.
 	User map[string]*userdict.Store
+	// StateDir keeps the operations of the user dictionaries
+	// (userdict-<client>.jsonl) and the name of this device ("device").
+	StateDir string
+	userMu   sync.Mutex
 	// Verbose logs every lookup (with the text before it).
 	Verbose bool
 	// Params order the candidates by their priors until the model is
@@ -60,7 +67,7 @@ func (e *Engine) order() *rank.Ranker {
 // learned is the candidates of the user dictionary for midashi: with okuri,
 // the confirmations of those confirmed with it.
 func (e *Engine) learned(client, midashi, okuri string) []userdict.Learned {
-	u, ok := e.user(client).Lookup(midashi)
+	u, ok := e.user(client, false).Lookup(midashi)
 	if !ok {
 		return nil
 	}
@@ -75,11 +82,128 @@ func (e *Engine) learned(client, midashi, okuri string) []userdict.Learned {
 	return out
 }
 
-func (e *Engine) user(client string) *userdict.Store {
-	if d, ok := e.User[client]; ok {
-		return d
+// ClientName is the name of the user dictionary of client: "default" for
+// "", for a name not of [A-Za-z0-9_-].
+func ClientName(client string) string {
+	if client == "" || strings.ContainsFunc(client, func(r rune) bool {
+		return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_' || r == '-')
+	}) {
+		return "default"
 	}
-	return e.User[""]
+	return client
+}
+
+// UserOptions are those of the user dictionary of client name.
+func (e *Engine) UserOptions(name string) userdict.Options {
+	return userdict.Options{
+		Log:        filepath.Join(e.StateDir, "userdict-"+name+".jsonl"),
+		DeviceFile: filepath.Join(e.StateDir, "device"),
+	}
+}
+
+// user is the user dictionary of client; with create, opened if it is not
+// (nil when it is not and create is false, or it cannot be opened).
+func (e *Engine) user(client string, create bool) *userdict.Store {
+	name := ClientName(client)
+	e.userMu.Lock()
+	defer e.userMu.Unlock()
+	if u, ok := e.User[name]; ok {
+		return u
+	}
+	if e.StateDir == "" {
+		return nil
+	}
+	opt := e.UserOptions(name)
+	if _, err := os.Stat(opt.Log); err != nil && !create {
+		return nil
+	}
+	u, err := userdict.Open(opt)
+	if err != nil {
+		log.Printf("user dictionary %s: %v", name, err)
+		return nil
+	}
+	if e.User == nil {
+		e.User = map[string]*userdict.Store{}
+	}
+	e.User[name] = u
+	return u
+}
+
+// Close closes the user dictionaries.
+func (e *Engine) Close() {
+	e.userMu.Lock()
+	defer e.userMu.Unlock()
+	for _, u := range e.User {
+		u.Close()
+	}
+}
+
+// learn records a confirmation (learn, register) or deletes (purge) a
+// candidate in the client's user dictionary.
+func (e *Engine) learn(req protocol.Request) protocol.Response {
+	resp := protocol.Response{ID: req.ID}
+	ari := false
+	switch req.Type {
+	case protocol.TypeNasi, "":
+	case protocol.TypeAri:
+		if _, c := jisyo.SplitMidashi(req.Word); c == "" {
+			resp.Error = fmt.Sprintf("%q: no consonant of okurigana", req.Word)
+			return resp
+		}
+		ari = true
+	default:
+		resp.Error = fmt.Sprintf("unknown type %q", req.Type)
+		return resp
+	}
+	if req.Word == "" || req.Candidate == nil || req.Candidate.Text == "" {
+		resp.Error = "word and candidate.text are needed"
+		return resp
+	}
+	u := e.user(req.Client, true)
+	if u == nil {
+		resp.Error = "no user dictionary"
+		return resp
+	}
+	var err error
+	if req.Op == protocol.OpPurge {
+		_, err = u.Purge(ari, req.Word, req.Candidate.Text)
+	} else {
+		c := jisyo.Candidate{Word: req.Candidate.Text, Annotation: req.Candidate.Annotation, Kind: jisyo.Kind(req.Candidate.Kind)}
+		if c.Kind == "" {
+			c.Kind = jisyo.Word
+		}
+		err = u.Learn(ari, req.Word, req.Okuri, jisyo.Format(c))
+	}
+	if err != nil {
+		resp.Error = err.Error()
+	}
+	return resp
+}
+
+// userList gives the readings of the user dictionary that start with the
+// prefix, by reading, their candidates the latest confirmed first.
+func (e *Engine) userList(req protocol.Request) protocol.Response {
+	resp := protocol.Response{ID: req.ID}
+	u := e.user(req.Client, false)
+	for _, k := range u.List(req.Prefix) {
+		ue, ok := u.Lookup(k)
+		if !ok {
+			continue
+		}
+		typ := protocol.TypeNasi
+		if _, c := jisyo.SplitMidashi(k); c != "" {
+			typ = protocol.TypeAri
+		}
+		ent := protocol.Entry{Type: typ, Word: k}
+		for _, c := range ue.Candidates {
+			ent.Candidates = append(ent.Candidates, protocol.Candidate{Text: c.Word, Annotation: c.Annotation, Kind: string(c.Kind), From: protocol.FromUser, Count: c.Count})
+		}
+		resp.Entries = append(resp.Entries, ent)
+		if req.N > 0 && len(resp.Entries) >= req.N {
+			break
+		}
+	}
+	return resp
 }
 
 // Handle answers a request.
@@ -93,6 +217,10 @@ func (e *Engine) Handle(req protocol.Request) protocol.Response {
 		return e.complete(req)
 	case protocol.OpUserOps, protocol.OpUserApply:
 		return e.userOps(req)
+	case protocol.OpLearn, protocol.OpRegister, protocol.OpPurge:
+		return e.learn(req)
+	case protocol.OpUserList:
+		return e.userList(req)
 	}
 	return protocol.Response{ID: req.ID, Error: fmt.Sprintf("unknown op %q", req.Op)}
 }
@@ -101,7 +229,7 @@ func (e *Engine) Handle(req protocol.Request) protocol.Response {
 var Features = []string{
 	protocol.FeatureLookup, protocol.FeatureOkuri, protocol.FeatureAnnotation,
 	protocol.FeatureClient, protocol.FeatureAfter, protocol.FeatureComplete,
-	protocol.FeatureUserOps,
+	protocol.FeatureUserOps, protocol.FeatureLearn, protocol.FeatureUserList,
 }
 
 // maxComplete bounds the entries of a completion without n.
@@ -121,7 +249,7 @@ func (e *Engine) complete(req protocol.Request) protocol.Response {
 	if limit <= 0 {
 		limit = maxComplete
 	}
-	u := e.user(req.Client)
+	u := e.user(req.Client, false)
 	keys := append(u.Complete(req.Prefix), e.Dicts.Complete(req.Prefix, limit)...)
 	slices.Sort(keys)
 	keys = slices.Compact(keys)
@@ -146,7 +274,7 @@ func (e *Engine) complete(req protocol.Request) protocol.Response {
 // userOps gives or merges the operations of the client's user dictionary.
 func (e *Engine) userOps(req protocol.Request) protocol.Response {
 	resp := protocol.Response{ID: req.ID}
-	u := e.user(req.Client)
+	u := e.user(req.Client, req.Op == protocol.OpUserApply)
 	if u == nil {
 		resp.Error = "no user dictionary"
 		return resp

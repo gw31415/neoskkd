@@ -126,3 +126,14 @@ func TestServe(t *testing.T) {
 		t.Error(err)
 	}
 }
+
+func TestComplete(t *testing.T) {
+	e := engine(t)
+	r := e.Handle(protocol.Request{ID: 1, Op: "complete", Prefix: "こう"})
+	if len(r.Entries) != 1 || r.Entries[0].Word != "こうえん" || r.Entries[0].Candidates[0].Text != "公演" || r.Entries[0].Candidates[0].From != "user" {
+		t.Errorf("%+v", r)
+	}
+	if r := e.Handle(protocol.Request{ID: 2, Op: "complete", Prefix: "こうえん"}); len(r.Entries) != 0 {
+		t.Errorf("the prefix itself: %+v", r)
+	}
+}

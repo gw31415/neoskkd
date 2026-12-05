@@ -36,14 +36,13 @@ shuntelligence は `--model` と同じフォルダの `kkc_lex_clean.bin`・`kkc
 import "github.com/gw31415/neoskkd/neoskkdict"
 
 Dictionaries: []engine.Dictionary{
-	engine.Prefer(neoskkdict.New(neoskkdict.Params{})), // ソケットは既定の場所
-	skkserv.New(skkserv.Params{Addr: "127.0.0.1:1178", Encoding: "utf-8"}),
+	engine.Prefer(neoskkdict.New(neoskkdict.Params{})), // ソケットは既定の場所。補完もこれ
 },
 ```
 
-- `engine.Prefer` で包むと、neoskkd が sure のときだけその 1 位がほかの辞書の順より前に出る。ただし goda-skk.vim v0.23.0 では、学習した候補が先頭にあるときは sure でも動かない。
+- 並びは「ユーザー辞書が学習した候補 → neoskkd の並び」になる。goda-skk.vim v0.23.0 は、学習した候補が先頭にあるときは neoskkd が sure でも動かさない。学習していない読みでは neoskkd の並びがそのまま出る。
 - `engine.NoLearn` は付けない (返すのは辞書の語なので、確定したら学習されてよい)。
-- 300ms 以内に答えない・つながらないときは候補なしで、skkserv と user-jisyo で変換が続く。つながらないときは 5 秒ごとにしか試さない。
+- 300ms 以内に答えない・つながらないときは候補なしになる (つながらないときは 5 秒ごとにしか試さない)。ほかに辞書が無いと、ユーザー辞書に無い読みは単語登録になるので、neoskkd は常駐させておく。
 
 ## 例文ベンチ
 

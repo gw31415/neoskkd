@@ -99,3 +99,15 @@ func TestEUCJP(t *testing.T) {
 		t.Errorf("%+v", e)
 	}
 }
+
+func TestComplete(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "jisyo")
+	os.WriteFile(path, []byte("こうえんかい /講演会/\nこう /高/\nこうえん /公園/\nこうえi /[い/恋/]/\nこうえんち /公園地/\nかんじ /漢字/\n"), 0o644)
+	d, _ := Open(path, "")
+	if got := d.Complete("こうえ", 0); !slices.Equal(got, []string{"こうえん", "こうえんかい", "こうえんち"}) {
+		t.Errorf("%q", got)
+	}
+	if got := (Dicts{d, d}).Complete("こうえん", 1); !slices.Equal(got, []string{"こうえんかい"}) {
+		t.Errorf("limit: %q", got)
+	}
+}

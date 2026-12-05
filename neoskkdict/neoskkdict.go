@@ -6,13 +6,12 @@
 //
 //	Dictionaries: []engine.Dictionary{
 //		engine.Prefer(neoskkdict.New(neoskkdict.Params{})),
-//		skkserv.New(skkserv.Params{Addr: "127.0.0.1:1178", Encoding: "utf-8"}),
 //	},
 //
-// It is an engine.OkuriDictionary and an engine.SureDictionary, and does
-// not complete. A server that does not answer in time (Timeout) gives no
+// It is an engine.OkuriDictionary and an engine.SureDictionary, and
+// completes from the dictionaries of the server too. A server that does not answer in time (Timeout) gives no
 // candidates, and one that cannot be reached is tried again every few
-// seconds only, so that the other dictionaries go on converting.
+// seconds only, so that typing does not wait for it.
 package neoskkdict
 
 import (
@@ -39,6 +38,9 @@ type Params struct {
 	Client string
 	// Candidates asked for (0: all).
 	Candidates int
+	// Completions: the entries of a completion asked for (0: the
+	// server's default, 100).
+	Completions int
 	// Timeout bounds a lookup (default 300ms).
 	Timeout time.Duration
 	// RetryAfter: a server that could not be reached is left alone this
@@ -118,9 +120,29 @@ func (d *Dictionary) LookupSure(ctx context.Context, typ engine.HenkanType, word
 	return out, resp.Sure, nil
 }
 
-// Complete gives nothing: the server does not complete.
-func (d *Dictionary) Complete(context.Context, string) ([]engine.Entry, error) {
-	return nil, nil
+// Complete gives the entries without okurigana whose reading starts with
+// prefix (and is longer), from the user dictionary and the dictionaries of
+// the server.
+func (d *Dictionary) Complete(ctx context.Context, prefix string) ([]engine.Entry, error) {
+	if prefix == "" {
+		return nil, nil
+	}
+	resp, err := d.Ask(ctx, protocol.Request{Op: protocol.OpComplete, Prefix: prefix, Client: d.p.Client, N: d.p.Completions})
+	if err != nil || resp == nil {
+		return nil, err
+	}
+	if resp.Error != "" {
+		return nil, fmt.Errorf("neoskkd: %s", resp.Error)
+	}
+	out := make([]engine.Entry, 0, len(resp.Entries))
+	for _, e := range resp.Entries {
+		ent := engine.Entry{Word: e.Word}
+		for _, c := range e.Candidates {
+			ent.Candidates = append(ent.Candidates, Format(c))
+		}
+		out = append(out, ent)
+	}
+	return out, nil
 }
 
 // Health asks the server for its state.

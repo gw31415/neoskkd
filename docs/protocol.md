@@ -19,7 +19,7 @@ neoskkd とクライアント (goda-skk 用の `neoskkdict` など) は、Unix �
 | フィールド | 型 | 内容 |
 | --- | --- | --- |
 | `id` | 整数 | 応答に同じ値が付く。クライアントが決める |
-| `op` | 文字列 | `"lookup"` か `"health"` |
+| `op` | 文字列 | `"lookup"`、`"complete"`、`"health"` |
 | `type` | 文字列 | `"nasi"` (送りなし、既定) か `"ari"` (送りあり) |
 | `word` | 文字列 | SKK の見出し。送りありは送り仮名の子音で終わる (`"おおi"`、`"きk"`)。数を含む読みは `#` の形 (`"#かい"`) でもよい |
 | `okuri` | 文字列 | 送りありのとき、打った送り仮名 (`"く"`)。分からなければ省く (その行のかなをすべて試す) |
@@ -64,7 +64,23 @@ neoskkd とクライアント (goda-skk 用の `neoskkdict` など) は、Unix �
 
 `sure` は、今の文が空でなく、1 位に点数が付いていて、1 位と 2 位の点数の差が margin (`--margin` 既定 2.0) 以上のとき true。
 
-goda-skk では `engine.Prefer` で包むと、sure のときだけ 1 位がほかの辞書の順より前に出る。ただし goda-skk.vim v0.23.0 は、ユーザー辞書が学習した候補が先頭にあるときはそれを動かさない (sure でも)。
+goda-skk では `engine.Prefer` で包むと、sure のときだけ 1 位が前の辞書の順より前に出る。ただし goda-skk.vim v0.23.0 は、ユーザー辞書が学習した候補が先頭にあるときはそれを動かさない (sure でも)。neoskkd が唯一の辞書なら、学習していない読みでは sure でなくても neoskkd の並びがそのまま出る。
+
+## 補完 (complete)
+
+```json
+{"id": 8, "op": "complete", "prefix": "こうえんか", "client": "goda", "n": 100}
+```
+
+```json
+{"id": 8, "entries": [
+  {"word": "こうえんかい", "candidates": [{"text": "講演会", "kind": "word", "from": "dict"}]}
+ ], "ms": 0.4}
+```
+
+- 読みが `prefix` で始まり、`prefix` より長い送りなしの見出しを、読みの順に `n` 個 (省略時 100) まで返す。ユーザー辞書の見出しも含む。
+- 各見出しの候補は lookup の 1 と同じ順 (ユーザー辞書 → システム辞書) で、点数は付けない。
+- 起動直後、見出しの整列 (myhugejisyo で数秒) が終わるまでは、最初の complete がそれを待つ。
 
 ## 状態 (health)
 
@@ -73,7 +89,7 @@ goda-skk では `engine.Prefer` で包むと、sure のときだけ 1 位がほ�
 ```
 
 ```json
-{"id": 1, "ready": true, "version": 1, "features": ["lookup", "okuri", "annotation", "client", "after"],
+{"id": 1, "ready": true, "version": 1, "features": ["lookup", "okuri", "annotation", "client", "after", "complete"],
  "model": "shuntelligence-open-S9", "dicts": ["/home/me/.skk/SKK-JISYO.myhugejisyo.utf8"]}
 ```
 

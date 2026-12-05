@@ -19,12 +19,14 @@ const (
 	FeatureAnnotation = "annotation" // annotation and kind apart from text
 	FeatureClient     = "client"     // user dictionaries by client
 	FeatureAfter      = "after"      // after, with a model that learned it
+	FeatureComplete   = "complete"   // op complete
 )
 
 // Ops.
 const (
-	OpLookup = "lookup"
-	OpHealth = "health"
+	OpLookup   = "lookup"
+	OpHealth   = "health"
+	OpComplete = "complete"
 )
 
 // Types of a reading.
@@ -46,6 +48,9 @@ type Request struct {
 	After  string `json:"after,omitempty"`
 	Client string `json:"client,omitempty"`
 	N      int    `json:"n,omitempty"`
+
+	// complete
+	Prefix string `json:"prefix,omitempty"`
 }
 
 // Kinds of a candidate.
@@ -72,6 +77,12 @@ type Candidate struct {
 	Score      *float64 `json:"score,omitempty"`
 }
 
+// Entry is a reading without okurigana and its candidates, of complete.
+type Entry struct {
+	Word       string      `json:"word"`
+	Candidates []Candidate `json:"candidates"`
+}
+
 // Response is a line from the server, for the request of the same ID.
 type Response struct {
 	ID    int64  `json:"id"`
@@ -81,6 +92,9 @@ type Response struct {
 	Candidates []Candidate `json:"candidates,omitempty"`
 	Sure       bool        `json:"sure,omitempty"`
 	Ms         float64     `json:"ms,omitempty"`
+
+	// complete
+	Entries []Entry `json:"entries,omitempty"`
 
 	// health
 	Ready    *bool    `json:"ready,omitempty"`

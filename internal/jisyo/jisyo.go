@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 
 	"golang.org/x/text/encoding/japanese"
@@ -21,6 +22,11 @@ type File struct {
 	mmap  bool
 	lines []line
 	table []uint32 // index+1 in lines of the first line of a key, 0 for none
+
+	// sorted are the indexes in lines of the first lines of the keys
+	// without okurigana, sorted by key, for completion (made once asked).
+	sortOnce sync.Once
+	sorted   []uint32
 }
 
 type line struct {
@@ -186,6 +192,41 @@ func (d *File) Lookup(midashi string) (Entry, bool) {
 	return out, len(out.Candidates) > 0 || len(out.Blocks) > 0
 }
 
+// PrepareComplete sorts the keys for Complete, if not yet: it takes a few
+// seconds for myhugejisyo, which a server does after it starts.
+func (d *File) PrepareComplete() {
+	d.sortOnce.Do(func() {
+		for _, j := range d.table {
+			if j == 0 {
+				continue
+			}
+			if _, okuri := SplitMidashi(string(d.key(d.lines[j-1]))); okuri == "" {
+				d.sorted = append(d.sorted, j-1)
+			}
+		}
+		slices.SortFunc(d.sorted, func(a, b uint32) int { return bytes.Compare(d.key(d.lines[a]), d.key(d.lines[b])) })
+	})
+}
+
+// Complete gives the keys without okurigana that start with prefix and are
+// longer, in order, at most limit (0: all).
+func (d *File) Complete(prefix string, limit int) []string {
+	d.PrepareComplete()
+	p := []byte(prefix)
+	i, _ := slices.BinarySearchFunc(d.sorted, p, func(j uint32, p []byte) int { return bytes.Compare(d.key(d.lines[j]), p) })
+	var out []string
+	for ; i < len(d.sorted) && (limit <= 0 || len(out) < limit); i++ {
+		k := d.key(d.lines[d.sorted[i]])
+		if !bytes.HasPrefix(k, p) {
+			break
+		}
+		if len(k) > len(p) {
+			out = append(out, string(k))
+		}
+	}
+	return out
+}
+
 // Close unmaps the file.
 func (d *File) Close() error {
 	if d.mmap {
@@ -227,6 +268,21 @@ func (e Entry) Ordered(okuri string) []Candidate {
 		out = appendNew(out, e.Blocks[okuri])
 	}
 	return appendNew(out, e.Candidates)
+}
+
+// Complete gives the keys without okurigana of every file that start with
+// prefix and are longer, in order, each once, at most limit (0: all).
+func (ds Dicts) Complete(prefix string, limit int) []string {
+	var all []string
+	for _, d := range ds {
+		all = append(all, d.Complete(prefix, limit)...)
+	}
+	slices.Sort(all)
+	all = slices.Compact(all)
+	if limit > 0 && len(all) > limit {
+		all = all[:limit]
+	}
+	return all
 }
 
 // Dicts are dictionary files looked up in order.

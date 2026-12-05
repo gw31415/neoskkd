@@ -14,6 +14,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -59,6 +60,8 @@ func (e *Engine) Handle(req protocol.Request) protocol.Response {
 		return e.lookup(req)
 	case protocol.OpHealth:
 		return e.health(req)
+	case protocol.OpComplete:
+		return e.complete(req)
 	}
 	return protocol.Response{ID: req.ID, Error: fmt.Sprintf("unknown op %q", req.Op)}
 }
@@ -66,7 +69,48 @@ func (e *Engine) Handle(req protocol.Request) protocol.Response {
 // Features of this server.
 var Features = []string{
 	protocol.FeatureLookup, protocol.FeatureOkuri, protocol.FeatureAnnotation,
-	protocol.FeatureClient, protocol.FeatureAfter,
+	protocol.FeatureClient, protocol.FeatureAfter, protocol.FeatureComplete,
+}
+
+// maxComplete bounds the entries of a completion without n.
+const maxComplete = 100
+
+// complete gives the entries without okurigana whose reading starts with
+// the prefix and is longer: those of the user dictionary, then those of the
+// dictionaries, by reading; the candidates in the order of lookup, not
+// scored.
+func (e *Engine) complete(req protocol.Request) protocol.Response {
+	t0 := time.Now()
+	resp := protocol.Response{ID: req.ID}
+	if req.Prefix == "" {
+		return resp
+	}
+	limit := req.N
+	if limit <= 0 {
+		limit = maxComplete
+	}
+	u := e.user(req.Client)
+	keys := append(u.Complete(req.Prefix), e.Dicts.Complete(req.Prefix, limit)...)
+	slices.Sort(keys)
+	keys = slices.Compact(keys)
+	if len(keys) > limit {
+		keys = keys[:limit]
+	}
+	for _, k := range keys {
+		var user []jisyo.Candidate
+		if ue, ok := u.Lookup(k); ok {
+			user = ue.Candidates
+		}
+		ent := protocol.Entry{Word: k}
+		for _, c := range rank.Merge(user, e.Dicts.Lookup(k).Candidates) {
+			ent.Candidates = append(ent.Candidates, protocol.Candidate{Text: c.Word, Annotation: c.Annotation, Kind: string(c.Kind), From: string(c.From)})
+		}
+		if len(ent.Candidates) > 0 {
+			resp.Entries = append(resp.Entries, ent)
+		}
+	}
+	resp.Ms = round(float64(time.Since(t0).Microseconds()) / 1000)
+	return resp
 }
 
 func (e *Engine) health(req protocol.Request) protocol.Response {

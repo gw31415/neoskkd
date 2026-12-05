@@ -125,3 +125,18 @@ func TestRestarted(t *testing.T) {
 		t.Errorf("%q %v", cs, err)
 	}
 }
+
+func TestComplete(t *testing.T) {
+	sock, got := fakeServer(t, 0, func(req protocol.Request) protocol.Response {
+		return protocol.Response{Entries: []protocol.Entry{{Word: "こうえんかい", Candidates: []protocol.Candidate{{Text: "講演会", Annotation: "a;b", Kind: "word"}}}}}
+	})
+	d := New(Params{Socket: sock})
+	defer d.Close()
+	es, err := d.Complete(context.Background(), "こうえん")
+	if err != nil || len(es) != 1 || es[0].Word != "こうえんかい" || es[0].Candidates[0] != `講演会;(concat "a\073b")` {
+		t.Errorf("%+v %v", es, err)
+	}
+	if r := (*got)[0]; r.Op != "complete" || r.Prefix != "こうえん" || r.Client != "goda" {
+		t.Errorf("%+v", r)
+	}
+}

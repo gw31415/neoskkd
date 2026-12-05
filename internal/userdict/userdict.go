@@ -70,6 +70,24 @@ func (d *Dict) reload() {
 	d.entries, d.mtime, d.size = entries, st.ModTime(), st.Size()
 }
 
+// Complete gives the keys without okurigana that start with prefix and are
+// longer.
+func (d *Dict) Complete(prefix string) []string {
+	if d == nil {
+		return nil
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.reload()
+	var out []string
+	for k, e := range d.entries {
+		if e.Okuri == "" && len(k) > len(prefix) && strings.HasPrefix(k, prefix) {
+			out = append(out, k)
+		}
+	}
+	return out
+}
+
 // Lookup gives the entry of midashi ("おおi").
 func (d *Dict) Lookup(midashi string) (jisyo.Entry, bool) {
 	if d == nil {

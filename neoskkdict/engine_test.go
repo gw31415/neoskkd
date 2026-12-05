@@ -110,21 +110,6 @@ func (v *vim) typ(keys string) {
 	}
 }
 
-// memDict is a dictionary in memory, as skkserv would give.
-type memDict map[string][]string
-
-func (d memDict) Lookup(_ context.Context, _ engine.HenkanType, word string) ([]string, error) {
-	return d[word], nil
-}
-func (d memDict) Complete(context.Context, string) ([]engine.Entry, error) { return nil, nil }
-
-// skkserv is the order of SKK-JISYO.L, the shared server's.
-var skkserv = memDict{
-	"こうえん": {"公園", "講演", "公演", "後援", "好演"},
-	"きk":   {"聞", "聴", "効", "利", "訊"},
-	"かんじ":  {"漢字", "感じ", "幹事"},
-}
-
 // startServer runs neoskkd on a socket of its own.
 func startServer(t *testing.T) (socket string, stop func()) {
 	dir, jisyoL := os.Getenv("NEOSKKD_SHUNTI"), os.Getenv("NEOSKKD_JISYO_L")
@@ -174,7 +159,8 @@ func startServer(t *testing.T) (socket string, stop func()) {
 func TestEngine(t *testing.T) {
 	socket, stop := startServer(t)
 	nd := neoskkdict.New(neoskkdict.Params{Socket: socket})
-	dicts := []engine.Dictionary{engine.Prefer(nd), skkserv}
+	// neoskkd alone: no skkserv.
+	dicts := []engine.Dictionary{engine.Prefer(nd)}
 	for _, tc := range []struct{ before, keys, want string }{
 		{"教授の", "Kouenn <c-j>", "教授の講演"},
 		{"薬が", "KiKu<c-j>", "薬が効く"},
@@ -190,15 +176,19 @@ func TestEngine(t *testing.T) {
 		}
 	}
 
-	// neoskkd stopped: skkserv goes on converting.
+	// Completion from the dictionaries of neoskkd.
+	es, err := nd.Complete(context.Background(), "こうえんか")
+	if err != nil || len(es) == 0 || es[0].Word != "こうえんかい" {
+		t.Errorf("complete: %+v %v", es, err)
+	}
+
+	// neoskkd stopped: the user dictionary only, typing does not wait.
 	stop()
 	v := newVim(t, dicts...)
 	v.line = "教授の"
 	start := time.Now()
-	v.typ("Kouenn <c-j>")
-	if v.line != "教授の公園" {
-		t.Errorf("stopped: %q", v.line)
-	}
+	v.typ("Kouenn ")
+	t.Logf("stopped: %q", v.line)
 	if d := time.Since(start); d > time.Second {
 		t.Errorf("stopped: took %v", d)
 	}
@@ -211,7 +201,7 @@ func TestEngine(t *testing.T) {
 func TestEngineLearned(t *testing.T) {
 	socket, _ := startServer(t)
 	nd := neoskkdict.New(neoskkdict.Params{Socket: socket})
-	v := newVim(t, engine.Prefer(nd), skkserv)
+	v := newVim(t, engine.Prefer(nd))
 	// 公演 learned (the third, chosen with two spaces).
 	v.typ("Kouenn   <c-j>")
 	if !strings.HasSuffix(v.line, "公演") {
@@ -224,7 +214,7 @@ func TestEngineLearned(t *testing.T) {
 		t.Errorf("learned: %q", v.line)
 	}
 	// A reading not learned: 講演.
-	v = newVim(t, engine.Prefer(nd), skkserv)
+	v = newVim(t, engine.Prefer(nd))
 	v.line = "教授の"
 	v.typ("Kouenn <c-j>")
 	if v.line != "教授の講演" {

@@ -203,6 +203,14 @@ func serve(args []string) error {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	// The keys sorted for completion, in the background.
+	go func() {
+		t0 := time.Now()
+		for _, d := range ds {
+			d.PrepareComplete()
+		}
+		log.Printf("completion ready in %v", time.Since(t0).Round(time.Millisecond))
+	}()
 	// The dictionaries answer while the model loads (ready: false).
 	go func() {
 		m, err := c.loadModel()

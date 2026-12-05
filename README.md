@@ -8,7 +8,7 @@ goda-skk ──neoskkdict──Unix ソケット (JSON 行)──▶ neoskkd ─
                                                           └─ モデル: shuntelligence (既定) か zenz (llama.cpp)
 ```
 
-- 通信仕様: [docs/protocol.md](docs/protocol.md)
+- 通信仕様: Extended goda-skk Dictionary Protocol (EGDP)、[docs/protocol.md](docs/protocol.md)
 - ユーザー辞書: [docs/userdict.md](docs/userdict.md)
 - モデル
   - **shuntelligence** (既定): shunti IME の変換エンジン。エンジン (C++17、標準ライブラリだけ、MIT) を `third_party/shuntelligence` に同梱して cgo で一緒にビルドする。モデルとクリーン辞書は [shuntelligence Open v1](https://github.com/shuntilettuce/Japanese-IME-for-HarmonyOS-next/releases/tag/shuntelligence-open-v1) から取る (モデル MIT、辞書 MIT + Mozc の BSD-3-Clause / IPAdic)。
@@ -46,7 +46,7 @@ p, err := engine.New(engine.Config{
 host.Main(neoskkdict.WithPurge(p, nd)) // engine.Main の代わり。X の削除を neoskkd にも届ける
 ```
 
-- ユーザー辞書は neoskkd だけが持つ。ほかの IME は `learn`・`register`・`purge` を送る (docs/protocol.md)。goda-skk.vim はそれを送れないので、neoskkd を `--take-user-dict goda=PATH` (オプトイン) で起動する。goda が学習してファイルに書くと、neoskkd がすぐ確定として記録し、ファイルを空の辞書に差し替える。goda は変換のたびにファイルを読み直すので、自分では何も先頭に置かず、neoskkd の並びがそのまま出る。
+- ユーザー辞書は neoskkd だけが持つ。ほかの IME は `learn`・`register`・`purge` を送る (EGDP、docs/protocol.md)。goda-skk.vim はそれを送れないので、neoskkd を `--take-user-dict goda=PATH` (オプトイン) で起動する。goda が学習してファイルに書くと、neoskkd がすぐ確定として記録し、ファイルを空の辞書に差し替える。goda は変換のたびにファイルを読み直すので、自分では何も先頭に置かず、neoskkd の並びがそのまま出る。
 - 学習した語は無条件に先頭にはならない。確定の回数と新しさの加点がモデルの点数・辞書順と同じ式で比べられる (docs/protocol.md の「候補の並び」)。
 - goda の `X` (候補の削除) はファイルに出てこない (goda は自分の辞書にある語しか消さない)。`neoskkdict.WithPurge` で包むと、削除の確認 ("Really purge? ...") に Yes と答えたときに neoskkd に `purge` を送る。使わない語は、ほかの語を確定するにつれて加点が薄れていく (既定 3000 回で半分)。
 - `engine.NoLearn` は付けない (返すのは辞書の語なので、確定したら学習されてよい)。

@@ -1,7 +1,8 @@
 // Command neoskkd is a dictionary server of SKK that orders the candidates
 // of a reading by the text before it, with a model of kana-kanji conversion:
 // shuntelligence (the default) or zenz (built with the tag "llama"). It
-// serves the protocol of docs/protocol.md on a Unix socket.
+// serves the Extended goda-skk Dictionary Protocol (EGDP, docs/protocol.md) on a
+// Unix socket.
 //
 //	neoskkd --lex kkc_lex_clean.bin --model shuntelligence-open-S9.bin --dict ~/.skk/SKK-JISYO.myhugejisyo.utf8 [--take-user-dict goda=~/.skk/user-jisyo.utf8]
 //	neoskkd --backend zenz --model sweet-zenz-v1.2-small-Q8_0.gguf --dict ...

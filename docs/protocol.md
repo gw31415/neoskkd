@@ -1,4 +1,6 @@
-# neoskkd 通信仕様 (版 1)
+# Extended goda-skk Dictionary Protocol (EGDP) 版 1
+
+neoskkd が話す通信仕様。goda-skk.vim の辞書のインターフェース (`Dictionary`・`OkuriDictionary`・`ContextDictionary`・`SureDictionary`・補完) をソケット越しに引けるようにし、ユーザー辞書の操作 (確定・登録・削除・同期) を足したもの。goda-skk 以外の IME (フォークした macSKK など) もクライアントになれる。
 
 neoskkd とクライアント (goda-skk 用の `neoskkdict` など) は、Unix ソケットの上で **1 行に 1 つの JSON** を送り合う (改行区切り、UTF-8)。Go の型は `protocol` パッケージにある。
 
@@ -168,7 +170,7 @@ neoskkd はユーザー辞書を「候補の確定・削除の操作の記録」
 ```
 
 - `ready`: モデルを読み終えたか。起動直後は false で、その間の lookup は辞書の順のまま返る。
-- `version`: 通信仕様の版 (`protocol.Version`)。
+- `version`: EGDP の版 (`protocol.Version`)。
 - `features`: 使える機能の一覧。クライアントはこれを見て使い分ける。
 
 ## 拡張の約束

@@ -2,7 +2,7 @@
 
 ユーザー辞書は **neoskkd だけが持つ**。中身は「候補の確定・削除の操作の記録」で、学習した語は並びの点数の一要素になる (無条件に先頭にはしない)。クライアントごと (`client`) に 1 つあり、`~/.local/state/neoskkd/userdict-<client>.jsonl` に記録する。
 
-IME は確定・単語登録・削除を `learn`・`register`・`purge` で neoskkd に知らせる ([protocol.md](protocol.md))。それを送れない goda-skk.vim のためだけに、オプトインで goda が書くファイルを取り込んで、すぐ空の辞書に差し替える (`--take-user-dict goda=PATH`、下の図)。
+IME は確定・単語登録・削除を `learn`・`register`・`purge` で neoskkd に知らせる (EGDP、[protocol.md](protocol.md))。それを送れない goda-skk.vim のためだけに、オプトインで goda が書くファイルを取り込んで、すぐ空の辞書に差し替える (`--take-user-dict goda=PATH`、下の図)。
 
 ```
 goda ──学習して書く──▶ user-jisyo.utf8 ──取り込む──▶ 操作 ──▶ 記録 (~/.local/state/neoskkd/userdict-goda.jsonl)

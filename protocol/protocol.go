@@ -1,5 +1,6 @@
-// Package protocol is the protocol between neoskkd and its clients: one JSON
-// object a line on a Unix socket (docs/protocol.md). It has no cgo, for the
+// Package protocol is the Extended goda-skk Dictionary Protocol (EGDP), between
+// neoskkd and its clients: one JSON object a line on a Unix socket
+// (docs/protocol.md). It has no cgo, for the
 // clients (neoskkdict).
 package protocol
 

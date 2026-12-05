@@ -21,7 +21,7 @@ neoskkd とクライアント (goda-skk 用の `neoskkdict` など) は、Unix �
 | フィールド | 型 | 内容 |
 | --- | --- | --- |
 | `id` | 整数 | 応答に同じ値が付く。クライアントが決める |
-| `op` | 文字列 | `"lookup"`、`"complete"`、`"health"`、ユーザー辞書の `"learn"`・`"register"`・`"purge"`・`"user_list"`・`"user_ops"`・`"user_apply"` |
+| `op` | 文字列 | `"lookup"`、`"complete"`、`"health"`、ユーザー辞書の `"learn"`・`"register"`・`"purge"`・`"user_list"`・`"reverse"`・`"user_ops"`・`"user_apply"` |
 | `type` | 文字列 | `"nasi"` (送りなし、既定) か `"ari"` (送りあり) |
 | `word` | 文字列 | SKK の見出し。送りありは送り仮名の子音で終わる (`"おおi"`、`"きk"`)。数を含む読みは `#` の形 (`"#かい"`) でもよい |
 | `okuri` | 文字列 | 送りありのとき、打った送り仮名 (`"く"`)。分からなければ省く (その行のかなをすべて試す) |
@@ -29,6 +29,7 @@ neoskkd とクライアント (goda-skk 用の `neoskkdict` など) は、Unix �
 | `after` | 文字列 | 読みの後ろの文字列 (任意)。後ろの文脈を学んだモデル (shuntelligence の S9・M5・XS6、zenz-v3.2 以降) のときだけ使う |
 | `client` | 文字列 | `"goda"`、`"macskk"` など (英数字と `_` `-`)。neoskkd はクライアントごとにユーザー辞書を持ち、これで選ぶ。省略・それ以外の文字を含む名前は `"default"` |
 | `n` | 整数 | 返す候補の数の上限。0 か省略ですべて |
+| `no_user` | 真偽 | true ならユーザー辞書を使わない (語も確定の記録も)。クライアントのプライベートモード (macSKK の「プライベートモードでユーザー辞書を参照しない」) 用。`complete` でも使える。features の `"no_user"` |
 
 ## 応答
 
@@ -128,6 +129,21 @@ goda-skk では `engine.Prefer` で包むと、sure のときだけ 1 位が前�
 - `prefix` で始まる見出しを、見出しの順に `n` 個 (省略ですべて) 返す。送りありも含み、`type` で分かる。
 - 候補は最後に確定した順で、`count` は確定の回数 (全端末の合計、最後の削除より後)。辞書の管理画面や書き出しに使う。
 
+## ユーザー辞書を逆引きする (reverse)
+
+```json
+{"id": 15, "op": "reverse", "client": "macskk", "candidate": {"text": "講演"}}
+```
+
+```json
+{"id": 15, "entries": [
+  {"type": "nasi", "word": "こうえん", "candidates": [{"text": "講演", "annotation": "lecture", "kind": "word", "from": "user", "count": 3}]}
+ ]}
+```
+
+- ユーザー辞書の見出しのうち、`candidate.text` を候補に持つものを、その候補を最後に確定した順 (新しい順) に返す。各見出しの `candidates` はその候補 1 つだけ。`n` で上限。
+- システム辞書は引かない。クライアントの再変換 (選んだ文字列から読みを引く) に使う。features の `"reverse"`。
+
 ## クライアントのファイルを取り込む (オプトイン)
 
 `learn` などを送れないクライアント (今の goda-skk.vim) のために、そのクライアントが自分で書くユーザー辞書のファイルを neoskkd が取り込める。**既定では取り込まない。** neoskkd を `--take-user-dict CLIENT=PATH` で起動したときだけ、PATH に書かれた学習を `learn` として記録し、ファイルを空の辞書に差し替える ([userdict.md](userdict.md))。
@@ -165,7 +181,7 @@ neoskkd はユーザー辞書を「候補の確定・削除の操作の記録」
 ```
 
 ```json
-{"id": 1, "ready": true, "version": 1, "features": ["lookup", "okuri", "annotation", "client", "after", "complete", "user_ops", "learn", "user_list"],
+{"id": 1, "ready": true, "version": 1, "features": ["lookup", "okuri", "annotation", "client", "after", "complete", "user_ops", "learn", "user_list", "no_user", "reverse"],
  "model": "shuntelligence-open-S9", "dicts": ["/home/me/.skk/SKK-JISYO.myhugejisyo.utf8"]}
 ```
 

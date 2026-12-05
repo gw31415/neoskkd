@@ -41,7 +41,12 @@ func engine(t *testing.T) *Engine {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &Engine{Dicts: jisyo.Dicts{d}, User: map[string]*userdict.Dict{"": userdict.New(user, "")}}
+	u, err := userdict.Open(userdict.Options{Path: user, Log: filepath.Join(dir, "ops.jsonl"), Device: "test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { u.Close() })
+	return &Engine{Dicts: jisyo.Dicts{d}, User: map[string]*userdict.Store{"": u}}
 }
 
 func TestLookup(t *testing.T) {

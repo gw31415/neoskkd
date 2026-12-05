@@ -1,0 +1,384 @@
+package userdict
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"log"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/fsnotify/fsnotify"
+	"github.com/gw31415/neoskkd/internal/jisyo"
+	"golang.org/x/text/encoding/japanese"
+)
+
+// Options of a store.
+type Options struct {
+	// Path is the client's file (~/.skk/user-jisyo.utf8).
+	Path string
+	// Encoding of the file: "utf-8" (default) or "euc-jp".
+	Encoding string
+	// Log is the record of the operations (a JSON object a line).
+	Log string
+	// Device names this computer in the stamps; read from (or made in)
+	// DeviceFile when empty.
+	Device     string
+	DeviceFile string
+}
+
+// Store is a user dictionary kept as operations: it follows the client's
+// file and writes back the dictionary of the operations.
+type Store struct {
+	opt Options
+
+	mu      sync.Mutex
+	st      *state
+	clock   int64
+	before  *view  // the client's last file
+	written *view  // our last write, until the client rewrites the file
+	seen    string // the hash of the file as last read or written
+	entries map[string]jisyo.Entry
+	logf    *os.File
+}
+
+// DefaultStateDir is ~/.local/state/neoskkd.
+func DefaultStateDir() string {
+	if d := os.Getenv("XDG_STATE_HOME"); d != "" {
+		return filepath.Join(d, "neoskkd")
+	}
+	h, _ := os.UserHomeDir()
+	return filepath.Join(h, ".local", "state", "neoskkd")
+}
+
+// Open reads the record and the file. Without a record, the file is the
+// first operations; with one, what the client changed while the server
+// was not running.
+func Open(opt Options) (*Store, error) {
+	opt.Path = jisyo.ExpandHome(opt.Path)
+	if opt.Device == "" {
+		d, err := device(opt.DeviceFile)
+		if err != nil {
+			return nil, err
+		}
+		opt.Device = d
+	}
+	if err := os.MkdirAll(filepath.Dir(opt.Log), 0o700); err != nil {
+		return nil, err
+	}
+	s := &Store{opt: opt, st: newState(), before: &view{}}
+	if err := s.readLog(); err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(opt.Log, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	s.logf = f
+	// The client's last file is the state's: the difference is the client's.
+	s.before = s.st.view()
+	if err := s.Sync(); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+func device(path string) (string, error) {
+	if b, err := os.ReadFile(path); err == nil && len(bytes.TrimSpace(b)) > 0 {
+		return string(bytes.TrimSpace(b)), nil
+	}
+	h, _ := os.Hostname()
+	h, _, _ = strings.Cut(h, ".")
+	var r [4]byte
+	rand.Read(r[:])
+	d := h + "-" + hex.EncodeToString(r[:])
+	if path == "" {
+		return d, nil
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return "", err
+	}
+	return d, os.WriteFile(path, []byte(d+"\n"), 0o600)
+}
+
+func (s *Store) readLog() error {
+	f, err := os.Open(s.opt.Log)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	sc.Buffer(nil, 1<<20)
+	for sc.Scan() {
+		var op Op
+		if json.Unmarshal(sc.Bytes(), &op) != nil {
+			continue // a line cut by a crash
+		}
+		s.st.apply(op)
+		s.clock = max(s.clock, op.T)
+	}
+	return sc.Err()
+}
+
+// stamp is the next time of the hybrid logical clock.
+func (s *Store) stamp() Stamp {
+	s.clock = max(s.clock+1, time.Now().UnixNano())
+	return Stamp{T: s.clock, Dev: s.opt.Device}
+}
+
+func (s *Store) record(ops []Op) error {
+	var b bytes.Buffer
+	for _, op := range ops {
+		j, _ := json.Marshal(op)
+		b.Write(j)
+		b.WriteByte('\n')
+	}
+	if _, err := s.logf.Write(b.Bytes()); err != nil {
+		return err
+	}
+	return s.logf.Sync()
+}
+
+func (s *Store) euc() bool {
+	e := strings.ToLower(s.opt.Encoding)
+	return e == "euc-jp" || e == "euc_jp"
+}
+
+func hash(b []byte) string {
+	h := sha256.Sum256(b)
+	return hex.EncodeToString(h[:])
+}
+
+// Sync reads the client's file: what it changed becomes operations, and
+// the dictionary of the state is written back if the file differs.
+func (s *Store) Sync() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b, err := os.ReadFile(s.opt.Path)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		b = nil
+	case err != nil:
+		return err
+	}
+	if b != nil && hash(b) == s.seen && s.entries != nil {
+		return nil
+	}
+	next := &view{}
+	if b != nil {
+		s.seen = hash(b)
+		text := b
+		if s.euc() {
+			if text, err = japanese.EUCJP.NewDecoder().Bytes(b); err != nil {
+				return fmt.Errorf("%s: %w", s.opt.Path, err)
+			}
+		}
+		next = parseView(string(text))
+		base := s.before
+		if s.written != nil && loaded(next, s.written, s.before) {
+			base = s.written
+		}
+		ops := diff(base, next, s.stamp)
+		for _, op := range ops {
+			s.st.apply(op)
+		}
+		if err := s.record(ops); err != nil {
+			return err
+		}
+		s.before, s.written = next, nil
+	}
+	return s.materialize(b == nil, next)
+}
+
+// materialize makes the entries of the state and writes the file if it
+// differs from file (missing: written if the state has any).
+func (s *Store) materialize(missing bool, file *view) error {
+	v := s.st.view()
+	s.entries = v.entries()
+	if missing && len(v.ari)+len(v.nasi) == 0 || !missing && v.same(file) {
+		return nil
+	}
+	return s.write(v)
+}
+
+func (s *Store) write(v *view) error {
+	text := []byte(v.format())
+	if s.euc() {
+		var err error
+		if text, err = japanese.EUCJP.NewEncoder().Bytes(text); err != nil {
+			return err
+		}
+	}
+	if err := os.MkdirAll(filepath.Dir(s.opt.Path), 0o700); err != nil {
+		return err
+	}
+	tmp := s.opt.Path + ".neoskkd.tmp"
+	if err := os.WriteFile(tmp, text, 0o600); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, s.opt.Path); err != nil {
+		return err
+	}
+	s.written, s.seen = v, hash(text)
+	return nil
+}
+
+// Apply merges operations of other devices, and writes the file if the
+// dictionary changed.
+func (s *Store) Apply(ops []Op) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var kept []Op
+	for _, op := range ops {
+		if op.Kind != Confirm && op.Kind != Delete || op.Dev == "" {
+			continue
+		}
+		s.clock = max(s.clock, op.T)
+		if s.st.apply(op) {
+			kept = append(kept, op)
+		}
+	}
+	if len(kept) == 0 {
+		return nil
+	}
+	if err := s.record(kept); err != nil {
+		return err
+	}
+	file := s.written
+	if file == nil {
+		file = s.before
+	}
+	return s.materialize(false, file)
+}
+
+// Ops gives the operations of the record whose time is after since.
+func (s *Store) Ops(since int64) ([]Op, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	f, err := os.Open(s.opt.Log)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	var out []Op
+	sc := bufio.NewScanner(f)
+	sc.Buffer(nil, 1<<20)
+	for sc.Scan() {
+		var op Op
+		if json.Unmarshal(sc.Bytes(), &op) == nil && op.T > since {
+			out = append(out, op)
+		}
+	}
+	return out, sc.Err()
+}
+
+// Device is the name of this computer in the stamps.
+func (s *Store) Device() string { return s.opt.Device }
+
+// Watch syncs when the file changes, until ctx is done: by the
+// notifications of the system, and every few seconds in case one is lost.
+func (s *Store) Watch(ctx context.Context) {
+	w, err := fsnotify.NewWatcher()
+	if err == nil {
+		// The directory: the client replaces the file (a rename).
+		if err = w.Add(filepath.Dir(s.opt.Path)); err != nil {
+			w.Close()
+		}
+	}
+	var events <-chan fsnotify.Event
+	if err == nil {
+		defer w.Close()
+		events = w.Events
+	} else {
+		log.Printf("user dictionary %s: watch: %v (looked at every %v)", s.opt.Path, err, poll)
+	}
+	tick := time.NewTicker(poll)
+	defer tick.Stop()
+	var debounce <-chan time.Time
+	sync := func() {
+		if err := s.Sync(); err != nil {
+			log.Printf("user dictionary %s: %v", s.opt.Path, err)
+		}
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case ev := <-events:
+			if filepath.Clean(ev.Name) == filepath.Clean(s.opt.Path) {
+				debounce = time.After(debounceFor)
+			}
+		case <-debounce:
+			debounce = nil
+			sync()
+		case <-tick.C:
+			sync()
+		}
+	}
+}
+
+const (
+	poll        = 5 * time.Second
+	debounceFor = 50 * time.Millisecond
+)
+
+// Close closes the record.
+func (s *Store) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.logf.Close()
+}
+
+// Lookup gives the entry of midashi ("おおi").
+func (s *Store) Lookup(midashi string) (jisyo.Entry, bool) {
+	if s == nil {
+		return jisyo.Entry{}, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e, ok := s.entries[midashi]
+	return e, ok
+}
+
+// Complete gives the readings without okurigana that start with prefix
+// and are longer.
+func (s *Store) Complete(prefix string) []string {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []string
+	for k, e := range s.entries {
+		if e.Okuri == "" && len(k) > len(prefix) && strings.HasPrefix(k, prefix) {
+			out = append(out, k)
+		}
+	}
+	return out
+}
+
+// entries are the lines of v as jisyo reads them.
+func (v *view) entries() map[string]jisyo.Entry {
+	out := map[string]jisyo.Entry{}
+	text := v.format()
+	for line := range strings.SplitSeq(text, "\n") {
+		if e, ok := jisyo.ParseLine(line); ok {
+			out[e.Midashi()] = e
+		}
+	}
+	return out
+}

@@ -4,6 +4,7 @@
 package protocol
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 )
@@ -20,6 +21,7 @@ const (
 	FeatureClient     = "client"     // user dictionaries by client
 	FeatureAfter      = "after"      // after, with a model that learned it
 	FeatureComplete   = "complete"   // op complete
+	FeatureUserOps    = "user_ops"   // ops user_ops and user_apply
 )
 
 // Ops.
@@ -27,6 +29,10 @@ const (
 	OpLookup   = "lookup"
 	OpHealth   = "health"
 	OpComplete = "complete"
+	// OpUserOps gives the operations of the user dictionary after since.
+	OpUserOps = "user_ops"
+	// OpUserApply merges operations (of other devices) into it.
+	OpUserApply = "user_apply"
 )
 
 // Types of a reading.
@@ -51,6 +57,10 @@ type Request struct {
 
 	// complete
 	Prefix string `json:"prefix,omitempty"`
+
+	// user_ops, user_apply (with client)
+	Since int64           `json:"since,omitempty"`
+	Ops   json.RawMessage `json:"ops,omitempty"`
 }
 
 // Kinds of a candidate.
@@ -95,6 +105,10 @@ type Response struct {
 
 	// complete
 	Entries []Entry `json:"entries,omitempty"`
+
+	// user_ops: the operations (docs/protocol.md); device: this server's
+	Ops    json.RawMessage `json:"ops,omitempty"`
+	Device string          `json:"device,omitempty"`
 
 	// health
 	Ready    *bool    `json:"ready,omitempty"`

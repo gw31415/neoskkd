@@ -175,14 +175,17 @@ func serve(args []string) error {
 	c.flags(fs)
 	socket := fs.String("socket", protocol.DefaultSocket(), "the Unix socket")
 	var users list
-	fs.Var(&users, "user-dict", "a user dictionary, read only: PATH or CLIENT=PATH (repeat; ':euc-jp' after PATH for EUC-JP)")
+	fs.Var(&users, "user-dict", "the client's user dictionary, kept as operations and written back: PATH or CLIENT=PATH (repeat; ':euc-jp' after PATH for EUC-JP)")
+	stateDir := fs.String("state", userdict.DefaultStateDir(), "where the operations of the user dictionaries and the name of this device are kept")
 	fs.Parse(args)
 
 	ds, err := c.openDicts()
 	if err != nil {
 		return err
 	}
-	e := &server.Engine{Dicts: ds, User: map[string]*userdict.Dict{}, Verbose: c.verbose}
+	e := &server.Engine{Dicts: ds, User: map[string]*userdict.Store{}, Verbose: c.verbose}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 	for _, u := range users {
 		client, path, ok := strings.Cut(u, "=")
 		if !ok {
@@ -192,7 +195,21 @@ func serve(args []string) error {
 		if p, en, ok := strings.Cut(path, ":"); ok && (en == "euc-jp" || en == "utf-8") {
 			path, enc = p, en
 		}
-		e.User[client] = userdict.New(path, enc)
+		name := client
+		if name == "" {
+			name = "default"
+		}
+		st, err := userdict.Open(userdict.Options{
+			Path: path, Encoding: enc,
+			Log:        filepath.Join(*stateDir, "userdict-"+name+".jsonl"),
+			DeviceFile: filepath.Join(*stateDir, "device"),
+		})
+		if err != nil {
+			return fmt.Errorf("user dictionary %s: %w", path, err)
+		}
+		defer st.Close()
+		go st.Watch(ctx)
+		e.User[client] = st
 	}
 	l, err := server.Listen(*socket)
 	if err != nil {
@@ -201,8 +218,6 @@ func serve(args []string) error {
 	defer os.Remove(*socket)
 	log.Printf("listening on %s", *socket)
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 	// The keys sorted for completion, in the background.
 	go func() {
 		t0 := time.Now()

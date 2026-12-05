@@ -4,11 +4,12 @@ SKK の変換候補を、カーソルの前の文脈に合わせて並べ替え�
 
 ```
 goda-skk ──neoskkdict──Unix ソケット (JSON 行)──▶ neoskkd ─┬─ SKK 辞書 (mmap、ハッシュ索引)
-                                                          ├─ ユーザー辞書 (読むだけ)
+                                                          ├─ ユーザー辞書 (操作の記録、goda のファイルに書き戻す)
                                                           └─ モデル: shuntelligence (既定) か zenz (llama.cpp)
 ```
 
 - 通信仕様: [docs/protocol.md](docs/protocol.md)
+- ユーザー辞書: [docs/userdict.md](docs/userdict.md)
 - モデル
   - **shuntelligence** (既定): shunti IME の変換エンジン。エンジン (C++17、標準ライブラリだけ、MIT) を `third_party/shuntelligence` に同梱して cgo で一緒にビルドする。モデルとクリーン辞書は [shuntelligence Open v1](https://github.com/shuntilettuce/Japanese-IME-for-HarmonyOS-next/releases/tag/shuntelligence-open-v1) から取る (モデル MIT、辞書 MIT + Mozc の BSD-3-Clause / IPAdic)。
   - **zenz** (任意): `-tags llama` を付けてビルドしたときだけ入る。llama.cpp (`third_party/llama.cpp`、b13005 に固定) を静的リンクする。
@@ -84,7 +85,7 @@ NEOSKKD_HUGE=myhugejisyo go test -run Huge -v ./internal/jisyo     # 大きな�
 | `protocol` | 通信の型 (cgo なし、クライアント用) |
 | `neoskkdict` | goda-skk.vim の辞書 (`OkuriDictionary`・`SureDictionary`) |
 | `internal/jisyo` | SKK-JISYO の読み込みと内部表現 (読みと送り・語と注釈・送り仮名ブロック・数値と Lisp を分けて持つ) |
-| `internal/userdict` | ユーザー辞書の読み取り (更新時刻を見て読み直す) |
+| `internal/userdict` | ユーザー辞書を操作の記録 (候補ごとの LWW) として持ち、goda のファイルとの差分を取り、書き戻す |
 | `internal/rank` | 候補の並べ方と sure |
 | `internal/shunti` | shuntelligence のエンジンを呼ぶ |
 | `internal/zenz` | llama.cpp で zenz を呼ぶ (`-tags llama`) |

@@ -82,6 +82,32 @@ goda-skk では `engine.Prefer` で包むと、sure のときだけ 1 位が前�
 - 各見出しの候補は lookup の 1 と同じ順 (ユーザー辞書 → システム辞書) で、点数は付けない。
 - 起動直後、見出しの整列 (myhugejisyo で数秒) が終わるまでは、最初の complete がそれを待つ。
 
+## ユーザー辞書の操作 (user_ops / user_apply)
+
+neoskkd はユーザー辞書を「候補の確定・削除の操作の記録」として持つ ([userdict.md](userdict.md))。端末どうしの同期 (CRDT サーバー) はこの 2 つで操作をやりとりする。`client` でユーザー辞書を選ぶのは lookup と同じ。
+
+```json
+{"id": 9, "op": "user_ops", "client": "goda", "since": 0}
+```
+
+```json
+{"id": 9, "device": "mac-3f9a1c20", "ops": [
+  {"kind": "confirm", "midashi": "こうえん", "word": "講演", "raw": "講演;lecture", "t": 1796000000000000000, "dev": "mac-3f9a1c20"},
+  {"kind": "delete", "ari": true, "midashi": "きk", "block": "く", "word": "聞", "t": 1796000000000000001, "dev": "mac-3f9a1c20"}
+ ]}
+```
+
+- `since` より後の時刻 (`t`) の操作を、記録した順に返す。0 で全部。
+- 操作のフィールド: `kind` (`confirm` か `delete`)、`ari` (送りあり)、`midashi` (`"おおi"`)、`block` (送り仮名ブロックの送り仮名、`"い"`。見出しの候補なら無し)、`word` (注釈を除いた語)、`raw` (confirm のとき、SKK-JISYO の書き方の候補 `"講演;lecture"`)、`t` (ハイブリッド論理時計のナノ秒)、`dev` (端末名)。
+- `device`: この neoskkd の端末名。
+
+```json
+{"id": 10, "op": "user_apply", "client": "goda", "ops": [ ... ]}
+```
+
+- ほかの端末の操作を取り込む。同じ操作を何度送っても、どの順で送っても結果は同じ。辞書が変われば goda のファイルに書き戻し、goda は次の変換で読み直す。
+- 応答は `{"id": 10, "device": "..."}`、失敗は `error`。
+
 ## 状態 (health)
 
 ```json
@@ -89,7 +115,7 @@ goda-skk では `engine.Prefer` で包むと、sure のときだけ 1 位が前�
 ```
 
 ```json
-{"id": 1, "ready": true, "version": 1, "features": ["lookup", "okuri", "annotation", "client", "after", "complete"],
+{"id": 1, "ready": true, "version": 1, "features": ["lookup", "okuri", "annotation", "client", "after", "complete", "user_ops"],
  "model": "shuntelligence-open-S9", "dicts": ["/home/me/.skk/SKK-JISYO.myhugejisyo.utf8"]}
 ```
 

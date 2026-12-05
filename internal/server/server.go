@@ -29,7 +29,7 @@ import (
 type Engine struct {
 	Dicts jisyo.Dicts
 	// User is the user dictionary by client ("" for the default).
-	User map[string]*userdict.Dict
+	User map[string]*userdict.Store
 	// Verbose logs every lookup (with the text before it).
 	Verbose bool
 
@@ -46,7 +46,7 @@ func (e *Engine) SetRanker(r *rank.Ranker, modelName string) {
 // Ready reports whether the model is loaded.
 func (e *Engine) Ready() bool { return e.ranker.Load() != nil }
 
-func (e *Engine) user(client string) *userdict.Dict {
+func (e *Engine) user(client string) *userdict.Store {
 	if d, ok := e.User[client]; ok {
 		return d
 	}
@@ -62,6 +62,8 @@ func (e *Engine) Handle(req protocol.Request) protocol.Response {
 		return e.health(req)
 	case protocol.OpComplete:
 		return e.complete(req)
+	case protocol.OpUserOps, protocol.OpUserApply:
+		return e.userOps(req)
 	}
 	return protocol.Response{ID: req.ID, Error: fmt.Sprintf("unknown op %q", req.Op)}
 }
@@ -70,6 +72,7 @@ func (e *Engine) Handle(req protocol.Request) protocol.Response {
 var Features = []string{
 	protocol.FeatureLookup, protocol.FeatureOkuri, protocol.FeatureAnnotation,
 	protocol.FeatureClient, protocol.FeatureAfter, protocol.FeatureComplete,
+	protocol.FeatureUserOps,
 }
 
 // maxComplete bounds the entries of a completion without n.
@@ -110,6 +113,36 @@ func (e *Engine) complete(req protocol.Request) protocol.Response {
 		}
 	}
 	resp.Ms = round(float64(time.Since(t0).Microseconds()) / 1000)
+	return resp
+}
+
+// userOps gives or merges the operations of the client's user dictionary.
+func (e *Engine) userOps(req protocol.Request) protocol.Response {
+	resp := protocol.Response{ID: req.ID}
+	u := e.user(req.Client)
+	if u == nil {
+		resp.Error = "no user dictionary"
+		return resp
+	}
+	resp.Device = u.Device()
+	if req.Op == protocol.OpUserApply {
+		var ops []userdict.Op
+		if err := json.Unmarshal(req.Ops, &ops); err != nil {
+			resp.Error = err.Error()
+		} else if err := u.Apply(ops); err != nil {
+			resp.Error = err.Error()
+		}
+		return resp
+	}
+	ops, err := u.Ops(req.Since)
+	if err != nil {
+		resp.Error = err.Error()
+		return resp
+	}
+	if ops == nil {
+		ops = []userdict.Op{}
+	}
+	resp.Ops, _ = json.Marshal(ops)
 	return resp
 }
 

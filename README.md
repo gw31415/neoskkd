@@ -1,0 +1,96 @@
+# neoskkd
+
+SKK の変換候補を、カーソルの前の文脈に合わせて並べ替える辞書サーバー (試作)。候補は SKK 辞書 (myhugejisyo など) とユーザー辞書の語だけで、文章は生成しない。goda-skk.vim からは `neoskkdict` パッケージで使う。
+
+```
+goda-skk ──neoskkdict──Unix ソケット (JSON 行)──▶ neoskkd ─┬─ SKK 辞書 (mmap、ハッシュ索引)
+                                                          ├─ ユーザー辞書 (読むだけ)
+                                                          └─ モデル: shuntelligence (既定) か zenz (llama.cpp)
+```
+
+- 通信仕様: [docs/protocol.md](docs/protocol.md)
+- モデル
+  - **shuntelligence** (既定): shunti IME の変換エンジン。エンジン (C++17、標準ライブラリだけ、MIT) を `third_party/shuntelligence` に同梱して cgo で一緒にビルドする。モデルとクリーン辞書は [shuntelligence Open v1](https://github.com/shuntilettuce/Japanese-IME-for-HarmonyOS-next/releases/tag/shuntelligence-open-v1) から取る (モデル MIT、辞書 MIT + Mozc の BSD-3-Clause / IPAdic)。
+  - **zenz** (任意): `-tags llama` を付けてビルドしたときだけ入る。llama.cpp (`third_party/llama.cpp`、b13005 に固定) を静的リンクする。
+
+## ビルドと起動
+
+```sh
+make                 # bin/neoskkd (shuntelligence)
+make models          # ~/.local/share/neoskkd にモデルと辞書 (SHA-256 を確かめる)
+bin/neoskkd --model ~/.local/share/neoskkd/shuntelligence-open-S9.bin \
+  --dict ~/.skk/SKK-JISYO.myhugejisyo.utf8 --user-dict goda=~/.skk/user-jisyo.utf8
+bin/neoskkd lookup --before 教授の こうえん   # 試す
+
+# zenz も使うとき
+git submodule update --init && make llama && make zenz
+ZENZ=1 make models
+bin/neoskkd --backend zenz --model ~/.local/share/neoskkd/sweet-zenz-v1.2-small-Q8_0.gguf --dict ...
+```
+
+shuntelligence は `--model` と同じフォルダの `kkc_lex_clean.bin`・`kkc_variants_clean.tsv` を使う (`--lex`・`--variants` で変えられる)。主なオプション: `--top-k` (12)、`--w-rank` (1.0)、`--margin` (2.0)、`--scale` (shuntelligence のコストを点数 1 にする量、1000)、`--socket`、`-v` (lookup ごとにログ。入力中の文が出る)。
+
+## goda-skk から使う
+
+```go
+import "github.com/gw31415/neoskkd/neoskkdict"
+
+Dictionaries: []engine.Dictionary{
+	engine.Prefer(neoskkdict.New(neoskkdict.Params{})), // ソケットは既定の場所
+	skkserv.New(skkserv.Params{Addr: "127.0.0.1:1178", Encoding: "utf-8"}),
+},
+```
+
+- `engine.Prefer` で包むと、neoskkd が sure のときだけその 1 位がほかの辞書の順より前に出る。ただし goda-skk.vim v0.23.0 では、学習した候補が先頭にあるときは sure でも動かない。
+- `engine.NoLearn` は付けない (返すのは辞書の語なので、確定したら学習されてよい)。
+- 300ms 以内に答えない・つながらないときは候補なしで、skkserv と user-jisyo で変換が続く。つながらないときは 5 秒ごとにしか試さない。
+
+## 例文ベンチ
+
+`testdata/cases.tsv` (試作 zenzserv の 27 例文。行を足して増やせる) を流す:
+
+```sh
+bin/neoskkd bench --model ~/.local/share/neoskkd/shuntelligence-open-S9.bin --dict SKK-JISYO.L --repeat 3
+```
+
+SKK-JISYO.L、クラウドの x86 CPU 4 コアで測った値 (2026-12-05):
+
+| モデル | 正解 | sure (うち正解) | 中央値 | 最大 |
+| --- | --- | --- | --- | --- |
+| 辞書の順のまま | 11/27 | | | |
+| shuntelligence S9 (8.3MB) | 21/27 | 15 (13) | 4ms | 31ms |
+| shuntelligence M5 (19.7MB) | 21/27 | 14 (14) | 8ms | 52ms |
+| shuntelligence XS6 (2.7MB) | 16/27 | 8 (7) | 3ms | 26ms |
+| shuntelligence PureXS2 (2.7MB) | 15/27 | 8 (8) | 1ms | 25ms |
+| sweet-zenz v1.2 small Q8_0 | 21/27 | 13 (13) | 22ms | 71ms |
+
+sure の閾値 (`--margin`、`--scale`) は 27 例文で仮に決めた値で、実際の記録 (M4) を見て決め直す。
+
+## テスト
+
+```sh
+go test ./...                                   # モデル無しで動くもの
+NEOSKKD_SHUNTI=<Open v1 のファイルのフォルダ> NEOSKKD_JISYO_L=SKK-JISYO.L go test ./neoskkdict  # goda の engine から実際の neoskkd を引く
+NEOSKKD_MODEL=sweet-zenz.gguf go test -tags llama ./internal/zenz  # 試作 (llama-cpp-python 0.3.38) と対数確率が合うか
+NEOSKKD_HUGE=myhugejisyo go test -run Huge -v ./internal/jisyo     # 大きな辞書の読み込み時間
+```
+
+`testdata/logprobs.json` は `scripts/reference_logprobs.py` で試作 zenzserv から作った。
+
+## 構成
+
+| パス | 中身 |
+| --- | --- |
+| `cmd/neoskkd` | サーバー・`bench`・`lookup` |
+| `protocol` | 通信の型 (cgo なし、クライアント用) |
+| `neoskkdict` | goda-skk.vim の辞書 (`OkuriDictionary`・`SureDictionary`) |
+| `internal/jisyo` | SKK-JISYO の読み込みと内部表現 (読みと送り・語と注釈・送り仮名ブロック・数値と Lisp を分けて持つ) |
+| `internal/userdict` | ユーザー辞書の読み取り (更新時刻を見て読み直す) |
+| `internal/rank` | 候補の並べ方と sure |
+| `internal/shunti` | shuntelligence のエンジンを呼ぶ |
+| `internal/zenz` | llama.cpp で zenz を呼ぶ (`-tags llama`) |
+| `internal/server` | Unix ソケットのサーバー |
+
+## ライセンス
+
+`third_party/shuntelligence` は MIT (shuntilettuce)、`third_party/llama.cpp` は MIT。モデルと辞書はリポジトリに含めない。

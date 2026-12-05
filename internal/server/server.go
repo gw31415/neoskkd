@@ -1,0 +1,283 @@
+// Package server answers the protocol (package protocol) on a Unix socket:
+// it looks a reading up in the dictionaries and orders its candidates
+// (package rank).
+package server
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"os"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/gw31415/neoskkd/internal/jisyo"
+	"github.com/gw31415/neoskkd/internal/rank"
+	"github.com/gw31415/neoskkd/internal/userdict"
+	"github.com/gw31415/neoskkd/protocol"
+)
+
+// Engine looks readings up and orders their candidates.
+type Engine struct {
+	Dicts jisyo.Dicts
+	// User is the user dictionary by client ("" for the default).
+	User map[string]*userdict.Dict
+	// Verbose logs every lookup (with the text before it).
+	Verbose bool
+
+	ranker    atomic.Pointer[rank.Ranker]
+	modelName atomic.Value // string
+}
+
+// SetRanker makes the engine ready, ordering with r.
+func (e *Engine) SetRanker(r *rank.Ranker, modelName string) {
+	e.modelName.Store(modelName)
+	e.ranker.Store(r)
+}
+
+// Ready reports whether the model is loaded.
+func (e *Engine) Ready() bool { return e.ranker.Load() != nil }
+
+func (e *Engine) user(client string) *userdict.Dict {
+	if d, ok := e.User[client]; ok {
+		return d
+	}
+	return e.User[""]
+}
+
+// Handle answers a request.
+func (e *Engine) Handle(req protocol.Request) protocol.Response {
+	switch req.Op {
+	case protocol.OpLookup:
+		return e.lookup(req)
+	case protocol.OpHealth:
+		return e.health(req)
+	}
+	return protocol.Response{ID: req.ID, Error: fmt.Sprintf("unknown op %q", req.Op)}
+}
+
+// Features of this server.
+var Features = []string{
+	protocol.FeatureLookup, protocol.FeatureOkuri, protocol.FeatureAnnotation,
+	protocol.FeatureClient, protocol.FeatureAfter,
+}
+
+func (e *Engine) health(req protocol.Request) protocol.Response {
+	ready := e.Ready()
+	r := protocol.Response{ID: req.ID, Ready: &ready, Version: protocol.Version, Features: Features}
+	if s, ok := e.modelName.Load().(string); ok {
+		r.Model = s
+	}
+	for _, d := range e.Dicts {
+		r.Dicts = append(r.Dicts, d.Path)
+	}
+	return r
+}
+
+func (e *Engine) lookup(req protocol.Request) protocol.Response {
+	t0 := time.Now()
+	resp := protocol.Response{ID: req.ID}
+	q := rank.Query{Okuri: req.Okuri, Before: req.Before, After: req.After}
+	switch req.Type {
+	case protocol.TypeNasi, "":
+		q.Reading = req.Word
+	case protocol.TypeAri:
+		q.Reading, q.Consonant = jisyo.SplitMidashi(req.Word)
+		if q.Consonant == "" {
+			resp.Error = fmt.Sprintf("%q: no consonant of okurigana", req.Word)
+			return resp
+		}
+	default:
+		resp.Error = fmt.Sprintf("unknown type %q", req.Type)
+		return resp
+	}
+	if req.Word == "" {
+		return resp
+	}
+	var user []jisyo.Candidate
+	if u, ok := e.user(req.Client).Lookup(req.Word); ok {
+		user = u.Ordered(req.Okuri)
+	}
+	dict := e.Dicts.Lookup(req.Word).Ordered(req.Okuri)
+	cands := rank.Merge(user, dict)
+	res := rank.Result{}
+	for _, c := range cands {
+		res.Candidates = append(res.Candidates, rank.Ranked{Source: c})
+	}
+	if r := e.ranker.Load(); r != nil && len(cands) >= 2 {
+		var err error
+		res, err = r.Rank(q, cands)
+		if err != nil {
+			log.Printf("%s: %v (the order of the dictionaries)", req.Word, err)
+		}
+	}
+	n := len(res.Candidates)
+	if req.N > 0 {
+		n = min(n, req.N)
+	}
+	for _, c := range res.Candidates[:n] {
+		pc := protocol.Candidate{Text: c.Word, Annotation: c.Annotation, Kind: string(c.Kind), From: string(c.From)}
+		if c.HasScore {
+			s := round(c.Score)
+			pc.Score = &s
+		}
+		resp.Candidates = append(resp.Candidates, pc)
+	}
+	resp.Sure = res.Sure
+	resp.Ms = round(float64(time.Since(t0).Microseconds()) / 1000)
+	if e.Verbose {
+		log.Printf("%s%s [%s] %s → %s sure=%v %.1fms (model %.1fms)", req.Word, req.Okuri,
+			lastRunes(res.Sentence, 20), words(cands, 5), words2(res.Candidates, 5), res.Sure, resp.Ms,
+			float64(res.Model.Microseconds())/1000)
+	}
+	return resp
+}
+
+func round(f float64) float64 {
+	return float64(int64(f*1000+copysign(0.5, f))) / 1000
+}
+
+func copysign(a, b float64) float64 {
+	if b < 0 {
+		return -a
+	}
+	return a
+}
+
+func lastRunes(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[len(r)-n:])
+}
+
+func words(cs []rank.Source, n int) string {
+	s := ""
+	for i, c := range cs[:min(n, len(cs))] {
+		if i > 0 {
+			s += "/"
+		}
+		s += c.Word
+	}
+	return s
+}
+
+func words2(cs []rank.Ranked, n int) string {
+	ss := make([]rank.Source, len(cs))
+	for i, c := range cs {
+		ss[i] = c.Source
+	}
+	return words(ss, n)
+}
+
+// Listen opens the Unix socket at path (its directory made, a stale socket
+// removed), readable by the user only.
+func Listen(path string) (net.Listener, error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return nil, err
+	}
+	if c, err := net.Dial("unix", path); err == nil {
+		c.Close()
+		return nil, fmt.Errorf("%s: another server is listening", path)
+	}
+	os.Remove(path)
+	l, err := net.Listen("unix", path)
+	if err != nil {
+		return nil, err
+	}
+	if err := os.Chmod(path, 0o600); err != nil {
+		l.Close()
+		return nil, err
+	}
+	return l, nil
+}
+
+// maxLine bounds a request.
+const maxLine = 1 << 20
+
+// Serve answers the connections of l until ctx is done.
+func (e *Engine) Serve(ctx context.Context, l net.Listener) error {
+	var wg sync.WaitGroup
+	go func() {
+		<-ctx.Done()
+		l.Close()
+	}()
+	for {
+		c, err := l.Accept()
+		if err != nil {
+			wg.Wait()
+			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
+				return nil
+			}
+			return err
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			e.serveConn(ctx, c)
+		}()
+	}
+}
+
+// serveConn answers the requests of a connection in order.
+func (e *Engine) serveConn(ctx context.Context, c net.Conn) {
+	defer c.Close()
+	go func() {
+		<-ctx.Done()
+		c.Close()
+	}()
+	r := bufio.NewReaderSize(c, 64<<10)
+	w := bufio.NewWriter(c)
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false)
+	for {
+		line, err := readLine(r)
+		if err != nil {
+			if !errors.Is(err, io.EOF) && ctx.Err() == nil && !errors.Is(err, net.ErrClosed) {
+				log.Printf("connection: %v", err)
+			}
+			return
+		}
+		if len(line) == 0 {
+			continue
+		}
+		var req protocol.Request
+		var resp protocol.Response
+		if err := json.Unmarshal(line, &req); err != nil {
+			resp = protocol.Response{Error: "bad request: " + err.Error()}
+		} else {
+			resp = e.Handle(req)
+		}
+		if err := enc.Encode(resp); err != nil {
+			return
+		}
+		if err := w.Flush(); err != nil {
+			return
+		}
+	}
+}
+
+func readLine(r *bufio.Reader) ([]byte, error) {
+	var buf []byte
+	for {
+		chunk, isPrefix, err := r.ReadLine()
+		if err != nil {
+			return nil, err
+		}
+		buf = append(buf, chunk...)
+		if len(buf) > maxLine {
+			return nil, errors.New("request too long")
+		}
+		if !isPrefix {
+			return buf, nil
+		}
+	}
+}

@@ -1,0 +1,104 @@
+// Package protocol is the protocol between neoskkd and its clients: one JSON
+// object a line on a Unix socket (docs/protocol.md). It has no cgo, for the
+// clients (neoskkdict).
+package protocol
+
+import (
+	"os"
+	"path/filepath"
+)
+
+// Version of the protocol. A receiver ignores the fields it does not know;
+// a field never changes its meaning (a new one has a new name).
+const Version = 1
+
+// Features the server has (Health.Features).
+const (
+	FeatureLookup     = "lookup"
+	FeatureOkuri      = "okuri"      // okuri of lookup
+	FeatureAnnotation = "annotation" // annotation and kind apart from text
+	FeatureClient     = "client"     // user dictionaries by client
+	FeatureAfter      = "after"      // after, with a model that learned it
+)
+
+// Ops.
+const (
+	OpLookup = "lookup"
+	OpHealth = "health"
+)
+
+// Types of a reading.
+const (
+	TypeNasi = "nasi" // without okurigana
+	TypeAri  = "ari"  // with okurigana: word ends with its consonant ("おおi")
+)
+
+// Request is a line from the client.
+type Request struct {
+	ID int64  `json:"id"`
+	Op string `json:"op"`
+
+	// lookup
+	Type   string `json:"type,omitempty"`
+	Word   string `json:"word,omitempty"`
+	Okuri  string `json:"okuri,omitempty"`
+	Before string `json:"before,omitempty"`
+	After  string `json:"after,omitempty"`
+	Client string `json:"client,omitempty"`
+	N      int    `json:"n,omitempty"`
+}
+
+// Kinds of a candidate.
+const (
+	KindWord    = "word"
+	KindNumeric = "numeric"
+	KindLisp    = "lisp"
+)
+
+// Froms of a candidate.
+const (
+	FromUser = "user"
+	FromDict = "dict"
+)
+
+// Candidate is a candidate of a lookup.
+type Candidate struct {
+	// Text is the word, without the annotation; the stem for a reading
+	// with okurigana ("多", not "多い"). The expression of a Lisp one.
+	Text       string   `json:"text"`
+	Annotation string   `json:"annotation,omitempty"`
+	Kind       string   `json:"kind"`
+	From       string   `json:"from"`
+	Score      *float64 `json:"score,omitempty"`
+}
+
+// Response is a line from the server, for the request of the same ID.
+type Response struct {
+	ID    int64  `json:"id"`
+	Error string `json:"error,omitempty"`
+
+	// lookup
+	Candidates []Candidate `json:"candidates,omitempty"`
+	Sure       bool        `json:"sure,omitempty"`
+	Ms         float64     `json:"ms,omitempty"`
+
+	// health
+	Ready    *bool    `json:"ready,omitempty"`
+	Version  int      `json:"version,omitempty"`
+	Features []string `json:"features,omitempty"`
+	Model    string   `json:"model,omitempty"`
+	Dicts    []string `json:"dicts,omitempty"`
+}
+
+// DefaultSocket is where the server listens by default:
+// $XDG_RUNTIME_DIR/neoskkd.sock, or ~/.local/state/neoskkd/neoskkd.sock.
+func DefaultSocket() string {
+	if d := os.Getenv("XDG_RUNTIME_DIR"); d != "" {
+		return filepath.Join(d, "neoskkd.sock")
+	}
+	h, err := os.UserHomeDir()
+	if err != nil {
+		return filepath.Join(os.TempDir(), "neoskkd.sock")
+	}
+	return filepath.Join(h, ".local", "state", "neoskkd", "neoskkd.sock")
+}

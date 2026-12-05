@@ -1,0 +1,353 @@
+// Command neoskkd is a dictionary server of SKK that orders the candidates
+// of a reading by the text before it, with a model of kana-kanji conversion:
+// shuntelligence (the default) or zenz (built with the tag "llama"). It
+// serves the protocol of docs/protocol.md on a Unix socket.
+//
+//	neoskkd --lex kkc_lex_clean.bin --model shuntelligence-open-S9.bin --dict ~/.skk/SKK-JISYO.myhugejisyo.utf8 --user-dict ~/.skk/user-jisyo.utf8
+//	neoskkd --backend zenz --model sweet-zenz-v1.2-small-Q8_0.gguf --dict ...
+//	neoskkd bench --lex L --model M --dict SKK-JISYO.L [--cases testdata/cases.tsv]
+//	neoskkd lookup [--socket S] [--okuri く] [--before 薬が] きk
+package main
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"log"
+	"net"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"slices"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/gw31415/neoskkd/internal/jisyo"
+	"github.com/gw31415/neoskkd/internal/rank"
+	"github.com/gw31415/neoskkd/internal/server"
+	"github.com/gw31415/neoskkd/internal/shunti"
+	"github.com/gw31415/neoskkd/internal/userdict"
+	"github.com/gw31415/neoskkd/protocol"
+)
+
+type list []string
+
+func (l *list) String() string     { return strings.Join(*l, ",") }
+func (l *list) Set(s string) error { *l = append(*l, s); return nil }
+
+// common are the flags of serve and bench.
+type common struct {
+	backend, model    string
+	lex, variants     string
+	pre, rightContext string
+	dicts             list
+	gpuLayers         int
+	threads           int
+	topK, k           int
+	wRank, margin     float64
+	scale             float64
+	verbose, llamaV   bool
+}
+
+func (c *common) flags(fs *flag.FlagSet) {
+	fs.StringVar(&c.backend, "backend", "shunti", "the model: shunti (shuntelligence) or zenz (llama.cpp, built with -tags llama)")
+	fs.StringVar(&c.model, "model", "", "the model: shuntelligence-open-*.bin, or the gguf of zenz")
+	fs.StringVar(&c.lex, "lex", "", "shunti: the dictionary of the engine (kkc_lex_clean.bin; default: beside --model)")
+	fs.StringVar(&c.variants, "variants", "", "shunti: the table of variants (kkc_variants_clean.tsv; default: beside --model, if there)")
+	fs.IntVar(&c.k, "k", 40, "shunti: paths of the conversion")
+	fs.Float64Var(&c.scale, "scale", 1000, "shunti: costs per unit of score")
+	fs.Var(&c.dicts, "dict", "a dictionary of SKK-JISYO (repeat for more, in order)")
+	fs.IntVar(&c.gpuLayers, "gpu-layers", -1, "layers on the GPU (0: the CPU only)")
+	fs.IntVar(&c.threads, "threads", 0, "threads of the CPU (0: llama.cpp's default)")
+	fs.IntVar(&c.topK, "top-k", 12, "candidates scored, from the first")
+	fs.Float64Var(&c.wRank, "w-rank", 1.0, "weight of the order of the dictionaries")
+	fs.Float64Var(&c.margin, "margin", 2.0, "the first is sure when its score exceeds the second's by this")
+	fs.StringVar(&c.pre, "pre", "olmo", `the pre-tokenizer of the model ("-" for that of the file)`)
+	fs.StringVar(&c.rightContext, "right-context", "auto", "whether the model uses the text after (auto: by the name, zenz-v3.2 and later)")
+	fs.BoolVar(&c.verbose, "v", false, "log every lookup (with the text before it)")
+	fs.BoolVar(&c.llamaV, "llama-log", false, "let llama.cpp log")
+}
+
+func (c *common) openDicts() (jisyo.Dicts, error) {
+	var ds jisyo.Dicts
+	for _, p := range c.dicts {
+		t0 := time.Now()
+		d, err := jisyo.Open(p, "")
+		if err != nil {
+			return nil, err
+		}
+		log.Printf("%s: %d entries in %v", d.Path, d.Len(), time.Since(t0).Round(time.Millisecond))
+		ds = append(ds, d)
+	}
+	return ds, nil
+}
+
+// scorer is a model loaded.
+type scorer interface {
+	rank.Scorer
+	RightContext() bool
+	Close()
+}
+
+// backends load the models by name.
+var backends = map[string]func(c *common) (scorer, error){
+	"shunti": loadShunti,
+}
+
+func (c *common) loadModel() (scorer, error) {
+	if c.model == "" {
+		return nil, fmt.Errorf("no --model")
+	}
+	load, ok := backends[c.backend]
+	if !ok {
+		if c.backend == "zenz" {
+			return nil, fmt.Errorf("this neoskkd is built without zenz (go build -tags llama, after make llama)")
+		}
+		return nil, fmt.Errorf("unknown backend %q", c.backend)
+	}
+	t0 := time.Now()
+	m, err := load(c)
+	if err != nil {
+		return nil, err
+	}
+	log.Printf("%s: loaded in %v", filepath.Base(c.model), time.Since(t0).Round(time.Millisecond))
+	return m, nil
+}
+
+func loadShunti(c *common) (scorer, error) {
+	model := jisyo.ExpandHome(c.model)
+	dir := filepath.Dir(model)
+	lex := jisyo.ExpandHome(c.lex)
+	if lex == "" {
+		lex = filepath.Join(dir, "kkc_lex_clean.bin")
+	}
+	variants := jisyo.ExpandHome(c.variants)
+	if variants == "" {
+		if v := filepath.Join(dir, "kkc_variants_clean.tsv"); fileExists(v) {
+			variants = v
+		}
+	}
+	return shunti.Open(shunti.Params{Lex: lex, Model: model, Variants: variants, K: c.k, Scale: c.scale, Threads: c.threads})
+}
+
+func fileExists(p string) bool {
+	_, err := os.Stat(p)
+	return err == nil
+}
+
+func (c *common) rankParams(always bool) rank.Params {
+	return rank.Params{TopK: c.topK, WRank: c.wRank, Margin: c.margin, Always: always}
+}
+
+func modelName(path string) string {
+	return strings.TrimSuffix(strings.TrimSuffix(filepath.Base(path), ".gguf"), ".bin")
+}
+
+func main() {
+	log.SetFlags(0)
+	args := os.Args[1:]
+	cmd := "serve"
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		cmd, args = args[0], args[1:]
+	}
+	var err error
+	switch cmd {
+	case "serve":
+		err = serve(args)
+	case "bench":
+		err = bench(args)
+	case "lookup":
+		err = lookup(args)
+	default:
+		err = fmt.Errorf("unknown command %q (serve, bench or lookup)", cmd)
+	}
+	if err != nil {
+		log.Fatalf("neoskkd: %v", err)
+	}
+}
+
+func serve(args []string) error {
+	fs := flag.NewFlagSet("serve", flag.ExitOnError)
+	var c common
+	c.flags(fs)
+	socket := fs.String("socket", protocol.DefaultSocket(), "the Unix socket")
+	var users list
+	fs.Var(&users, "user-dict", "a user dictionary, read only: PATH or CLIENT=PATH (repeat; ':euc-jp' after PATH for EUC-JP)")
+	fs.Parse(args)
+
+	ds, err := c.openDicts()
+	if err != nil {
+		return err
+	}
+	e := &server.Engine{Dicts: ds, User: map[string]*userdict.Dict{}, Verbose: c.verbose}
+	for _, u := range users {
+		client, path, ok := strings.Cut(u, "=")
+		if !ok {
+			client, path = "", u
+		}
+		enc := ""
+		if p, en, ok := strings.Cut(path, ":"); ok && (en == "euc-jp" || en == "utf-8") {
+			path, enc = p, en
+		}
+		e.User[client] = userdict.New(path, enc)
+	}
+	l, err := server.Listen(*socket)
+	if err != nil {
+		return err
+	}
+	defer os.Remove(*socket)
+	log.Printf("listening on %s", *socket)
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	// The dictionaries answer while the model loads (ready: false).
+	go func() {
+		m, err := c.loadModel()
+		if err != nil {
+			log.Printf("model: %v (the order of the dictionaries only)", err)
+			return
+		}
+		e.SetRanker(rank.New(m, c.rankParams(false)), modelName(c.model))
+	}()
+	return e.Serve(ctx, l)
+}
+
+type benchCase struct {
+	left, midashi, right, okuri, want string
+}
+
+func readCases(path string) ([]benchCase, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	var out []benchCase
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		l := sc.Text()
+		if l == "" || strings.HasPrefix(l, "#") {
+			continue
+		}
+		fs := strings.Split(l, "\t")
+		if len(fs) != 5 {
+			return nil, fmt.Errorf("%s: %q: not 5 fields", path, l)
+		}
+		out = append(out, benchCase{fs[0], fs[1], fs[2], fs[3], fs[4]})
+	}
+	return out, sc.Err()
+}
+
+// bench orders the candidates of the cases (left context, reading, right
+// context, okurigana, answer) and counts the right first ones, as
+// zenzserv/bench.py did.
+func bench(args []string) error {
+	fs := flag.NewFlagSet("bench", flag.ExitOnError)
+	var c common
+	c.flags(fs)
+	cases := fs.String("cases", "testdata/cases.tsv", "the cases")
+	always := fs.Bool("always", true, "score the cases without text before too (as the prototype's bench)")
+	repeat := fs.Int("repeat", 1, "rounds (the times are of all)")
+	fs.Parse(args)
+	cs, err := readCases(*cases)
+	if err != nil {
+		return err
+	}
+	ds, err := c.openDicts()
+	if err != nil {
+		return err
+	}
+	m, err := c.loadModel()
+	if err != nil {
+		return err
+	}
+	defer m.Close()
+	r := rank.New(m, c.rankParams(*always))
+	right := "使わない"
+	if m.RightContext() {
+		right = "使う"
+	}
+	fmt.Printf("== %s  (右文脈: %s)\n", filepath.Base(c.model), right)
+	ok, dictOK, n, sure, sureOK := 0, 0, 0, 0, 0
+	var times []time.Duration
+	for round := range *repeat {
+		for _, bc := range cs {
+			entry := ds.Lookup(bc.midashi)
+			cands := rank.Merge(nil, entry.Ordered(bc.okuri))
+			if len(cands) == 0 {
+				fmt.Printf("  -- %s: 辞書に無い\n", bc.midashi)
+				continue
+			}
+			q := rank.Query{Before: bc.left, After: bc.right, Okuri: bc.okuri}
+			q.Reading, q.Consonant = jisyo.SplitMidashi(bc.midashi)
+			t0 := time.Now()
+			res, err := r.Rank(q, cands)
+			if err != nil {
+				return err
+			}
+			times = append(times, time.Since(t0))
+			if round > 0 {
+				continue
+			}
+			n++
+			first, dictFirst := res.Candidates[0].Word, cands[0].Word
+			mark := "✗"
+			if first == bc.want {
+				ok++
+				mark = "✓"
+			}
+			if dictFirst == bc.want {
+				dictOK++
+			}
+			s := ""
+			if res.Sure {
+				sure++
+				s = " sure"
+				if first == bc.want {
+					sureOK++
+				}
+			}
+			fmt.Printf("  %s %s[%s%s]%s  → %s%s  (正解 %s、辞書の1位 %s)\n", mark, bc.left, bc.midashi, bc.okuri, bc.right, first, s, bc.want, dictFirst)
+		}
+	}
+	slices.Sort(times)
+	fmt.Printf("  正解 %d/%d  (辞書の順のまま %d/%d)  sure %d (うち正解 %d)  時間 中央値 %.1fms 最大 %.1fms\n",
+		ok, n, dictOK, n, sure, sureOK, ms(times[len(times)/2]), ms(times[len(times)-1]))
+	return nil
+}
+
+func ms(d time.Duration) float64 { return float64(d.Microseconds()) / 1000 }
+
+// lookup asks a server, for trying.
+func lookup(args []string) error {
+	fs := flag.NewFlagSet("lookup", flag.ExitOnError)
+	socket := fs.String("socket", protocol.DefaultSocket(), "the Unix socket")
+	okuri := fs.String("okuri", "", "the okurigana typed (with a reading with okurigana)")
+	before := fs.String("before", "", "the text before the reading")
+	health := fs.Bool("health", false, "ask health instead")
+	fs.Parse(args)
+	req := protocol.Request{ID: 1, Op: protocol.OpLookup, Word: fs.Arg(0), Okuri: *okuri, Before: *before, Type: protocol.TypeNasi}
+	if *health {
+		req = protocol.Request{ID: 1, Op: protocol.OpHealth}
+	} else if r, o := jisyo.SplitMidashi(req.Word); o != "" && r != "" {
+		req.Type = protocol.TypeAri
+	}
+	conn, err := net.Dial("unix", *socket)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	b, _ := json.Marshal(req)
+	if _, err := conn.Write(append(b, '\n')); err != nil {
+		return err
+	}
+	line, err := bufio.NewReader(conn).ReadBytes('\n')
+	if err != nil {
+		return err
+	}
+	os.Stdout.Write(line)
+	return nil
+}

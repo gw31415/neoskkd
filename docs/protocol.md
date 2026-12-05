@@ -1,0 +1,107 @@
+# neoskkd 通信仕様 (版 1)
+
+neoskkd とクライアント (goda-skk 用の `neoskkdict` など) は、Unix ソケットの上で **1 行に 1 つの JSON** を送り合う (改行区切り、UTF-8)。Go の型は `protocol` パッケージにある。
+
+## 接続
+
+- **ソケット:** `$XDG_RUNTIME_DIR/neoskkd.sock`、`XDG_RUNTIME_DIR` が無ければ `~/.local/state/neoskkd/neoskkd.sock` (`protocol.DefaultSocket()`)。neoskkd は `--socket` で変えられる。パーミッションは 0600 で、作ったユーザーだけがつなげる。
+- **接続は使い回す。** 1 つの接続の中では問い合わせを届いた順に 1 つずつ処理し、同じ順で応答を返す。応答には問い合わせと同じ `id` が付く。
+- 切れたらクライアントがつなぎ直す。応答を待ちきれずに諦めたクライアントは、その接続を閉じる (遅れて届く応答を読まないため)。
+- 1 行は 1 MiB まで。空行は読み飛ばす。
+- 外には何も送らない。`before` / `after` にはバッファーの任意の文字列が入るので、neoskkd は既定ではログにも出さない (`-v` のときだけ文の末尾 20 字を出す)。
+
+## 問い合わせ
+
+```json
+{"id": 7, "op": "lookup", "type": "ari", "word": "きk", "okuri": "く", "before": "薬が", "client": "goda", "n": 20}
+```
+
+| フィールド | 型 | 内容 |
+| --- | --- | --- |
+| `id` | 整数 | 応答に同じ値が付く。クライアントが決める |
+| `op` | 文字列 | `"lookup"` か `"health"` |
+| `type` | 文字列 | `"nasi"` (送りなし、既定) か `"ari"` (送りあり) |
+| `word` | 文字列 | SKK の見出し。送りありは送り仮名の子音で終わる (`"おおi"`、`"きk"`)。数を含む読みは `#` の形 (`"#かい"`) でもよい |
+| `okuri` | 文字列 | 送りありのとき、打った送り仮名 (`"く"`)。分からなければ省く (その行のかなをすべて試す) |
+| `before` | 文字列 | 読みの前の文字列。goda が渡すものをそのまま送る。文の切り出し (直前の `。．！？!?` と改行より後ろ、最大 40 字) は neoskkd が行う |
+| `after` | 文字列 | 読みの後ろの文字列 (任意)。後ろの文脈を学んだモデル (shuntelligence の S9・M5・XS6、zenz-v3.2 以降) のときだけ使う |
+| `client` | 文字列 | `"goda"`、`"ddskk"` など。neoskkd はこれでユーザー辞書を選ぶ (`--user-dict goda=PATH`)。無い名前・省略は既定のユーザー辞書 |
+| `n` | 整数 | 返す候補の数の上限。0 か省略ですべて |
+
+## 応答
+
+```json
+{"id": 7, "candidates": [
+  {"text": "効", "kind": "word", "from": "dict", "score": -0.42},
+  {"text": "聞", "kind": "word", "from": "user", "score": -3.1},
+  {"text": "利", "annotation": "気が利く", "kind": "word", "from": "dict"}
+ ], "sure": true, "ms": 4.1}
+```
+
+| フィールド | 型 | 内容 |
+| --- | --- | --- |
+| `candidates` | 配列 | 並べ替えた候補。無ければ省く |
+| `candidates[].text` | 文字列 | 候補の語。注釈は付けない。送りありは語幹 (`"多"` であって `"多い"` ではない)。SKK-JISYO で `(concat "a\057b")` と書かれた語は、ほどいた実際の文字 (`"a/b"`) |
+| `candidates[].annotation` | 文字列 | 注釈 (`;` より後ろ、ほどいたもの)。無ければ省く |
+| `candidates[].kind` | 文字列 | `"word"`、`"numeric"` (数値変換のテンプレート `"第#1回"`)、`"lisp"` (Lisp の式そのもの)。展開・評価はクライアントの仕事 |
+| `candidates[].from` | 文字列 | `"user"` (ユーザー辞書) か `"dict"` (システム辞書) |
+| `candidates[].score` | 数 | 並べ替えに使った総合点 (大きいほど上)。点数を付けた候補 (上位 k 個、既定 12) だけに付く |
+| `sure` | 真偽 | neoskkd が 1 位に自信があるとき true (下記)。false のときは省く |
+| `ms` | 数 | neoskkd の中でかかった時間 (ミリ秒) |
+| `error` | 文字列 | 失敗したときだけ。そのときほかのフィールドは無い |
+
+### 候補の並び
+
+1. ユーザー辞書の候補 (学習順) → システム辞書の候補 (`--dict` の順)。同じ語は前に残す。送りありは、送り仮名別のブロック (`[く/効/]`) のうち `okuri` に合うものを先に置く。goda 自身の並びと同じ順になる。
+2. 今の文が空でなければ、この並びの上位 k 個に点数を付ける: `score = モデルの点数 − w_rank·log(1+順位)` (`--w-rank` 既定 1.0)。
+   - shuntelligence: 読み (送りありは語幹＋送り仮名) を文脈付きで変換した上位 40 経路のうち、候補 (＋送り仮名) と同じ表記の経路のコスト ÷ 1000 の符号を変えたもの。経路に無い候補は最も悪い経路より 2 低い。
+   - zenz: 候補 (＋送り仮名) の対数確率。
+   - 数値変換・Lisp の候補には付けず、付けた候補の平均を使って元の辺りに残す。
+3. 点数の順に並べ、k 個より後ろは元の順で後ろに付ける。
+4. 今の文が空、モデルがまだ読み込み中、点数を付けられる候補が 2 つ未満のときは、1 の並びのまま返す (`score` 無し、`sure` は false)。
+
+### sure
+
+`sure` は、今の文が空でなく、1 位に点数が付いていて、1 位と 2 位の点数の差が margin (`--margin` 既定 2.0) 以上のとき true。
+
+goda-skk では `engine.Prefer` で包むと、sure のときだけ 1 位がほかの辞書の順より前に出る。ただし goda-skk.vim v0.23.0 は、ユーザー辞書が学習した候補が先頭にあるときはそれを動かさない (sure でも)。
+
+## 状態 (health)
+
+```json
+{"id": 1, "op": "health"}
+```
+
+```json
+{"id": 1, "ready": true, "version": 1, "features": ["lookup", "okuri", "annotation", "client", "after"],
+ "model": "shuntelligence-open-S9", "dicts": ["/home/me/.skk/SKK-JISYO.myhugejisyo.utf8"]}
+```
+
+- `ready`: モデルを読み終えたか。起動直後は false で、その間の lookup は辞書の順のまま返る。
+- `version`: 通信仕様の版 (`protocol.Version`)。
+- `features`: 使える機能の一覧。クライアントはこれを見て使い分ける。
+
+## 拡張の約束
+
+- 受け手は知らないフィールドを無視する。
+- 既存のフィールドの意味は変えない。変えるときは新しい名前で足し、`features` に名前を足す。
+- 候補はオブジェクトなので、項目を後から足せる。`/` `;` `"` は JSON の中でそのまま書け、SKK-JISYO のようなエスケープは要らない。
+
+後から足す予定のもの (実装計画の「互換性」の節より):
+
+| 論点 | 今の扱い | 足すもの |
+| --- | --- | --- |
+| 送り仮名の厳密な区別 | `okuri` を送り仮名込みで評価して並びで区別する。辞書の送り仮名ブロックは内部表現に残す | 候補に `okuri` (合う送り仮名の一覧)、問い合わせに `strict_okuri` |
+| 注釈 | `annotation` (文字列) | `annotations` (構造のある配列) |
+| 数値変換 | `kind: "numeric"` でそのまま | `template` |
+| 辞書の出どころ | `from` (`user` / `dict`) | 辞書名と、health に辞書ごとのメタデータ (名前・版・ライセンス) |
+
+## 例
+
+```sh
+neoskkd lookup --before 教授の こうえん
+neoskkd lookup --okuri く --before 薬が きk
+neoskkd lookup --health
+# ソケットに直接
+printf '{"id":1,"op":"lookup","word":"こうえん","before":"教授の"}\n' | nc -U ~/.local/state/neoskkd/neoskkd.sock
+```

@@ -1,0 +1,4 @@
+shuntelligence-open-engine-v1.zip of the release shuntelligence-open-v1
+https://github.com/shuntilettuce/Japanese-IME-for-HarmonyOS-next/releases/tag/shuntelligence-open-v1
+(MIT License, LICENSE). Not changed here: engine_avx2.cpp (MSVC only), example.cpp,
+readings.txt and expected/ are left out.

@@ -5,9 +5,9 @@
 「教授の こうえん」なら講演、「薬が きく」なら効く。カーソルの前の文を変換モデルに読ませて、SKK 辞書の候補を並べ替えます。候補はあくまで SKK 辞書とユーザー辞書の語だけで、文章を生成することはありません。
 
 ```
-IME (goda-skk.vim など) ── EGDP (Unix ソケット + JSON 行) ──▶ neoskkd ─┬─ SKK 辞書 (myhugejisyo、SKK-JISYO.L …)
-                                                                      ├─ ユーザー辞書 (確定・削除の操作の記録)
-                                                                      └─ 変換モデル (shuntelligence / zenz)
+goda-skk.vim ── Unix ソケット ──▶ neoskkd ─┬─ SKK 辞書 (myhugejisyo、SKK-JISYO.L …)
+                                           ├─ ユーザー辞書 (確定・削除の操作の記録)
+                                           └─ 変換モデル (shuntelligence / zenz)
 ```
 
 ## Features
@@ -19,7 +19,6 @@ IME (goda-skk.vim など) ── EGDP (Unix ソケット + JSON 行) ──▶ n
 - [x] 学習は使った量で薄れる: 時間ではなく「その後にほかの語を何回確定したか」で半減する
 - [x] 補完: 読みの前方一致で見出しと候補を返す
 - [x] 大きな辞書を速く読む: mmap とハッシュ索引で 228 万見出しを 0.5 秒
-- [x] 開いた通信仕様 [EGDP](docs/protocol.md): 引く・補完・確定・登録・削除・一覧を JSON で
 - [x] goda-skk.vim のクライアント (`neoskkdict`)
 - [x] ユーザー辞書を操作の記録 (CRDT) として持つ: 端末ごとの操作をどの順で混ぜても同じ辞書になる
 - [ ] ユーザー辞書の CRDT 同期: 端末どうしで操作をやりとりするサーバー (操作の出し入れ `user_ops` / `user_apply` まではある)
@@ -102,7 +101,7 @@ bin/neoskkd --backend zenz --model ~/.local/share/neoskkd/sweet-zenz-v1.2-small-
 | `--backend shunti\|zenz` | モデルの種類 (既定 `shunti`) |
 | `--socket PATH` | ソケット (既定 `$XDG_RUNTIME_DIR/neoskkd.sock`) |
 | `--state DIR` | ユーザー辞書の記録の置き場所 (既定 `~/.local/state/neoskkd`) |
-| `--take-user-dict CLIENT=PATH` | 学習を送れない IME のファイルを取り込む (オプトイン、下を参照) |
+| `--take-user-dict CLIENT=PATH` | goda-skk のユーザー辞書のファイルを取り込む (下を参照) |
 | `-v` | 引くたびにログを出す (入力中の文の末尾が出る) |
 
 ## goda-skk.vim から使う
@@ -137,17 +136,6 @@ goda-skk.vim は確定を辞書に知らせる口を持たないので、次の 
 
 neoskkd が答えないとき (300ms) は候補なしになり、入力は待たされません。
 
-## ほかの IME から使う
-
-[EGDP](docs/protocol.md) を話せば、どの IME からでも使えます。確定・単語登録・削除をそのつど送れば、`--take-user-dict` は要りません。
-
-```json
-{"id": 1, "op": "lookup", "type": "nasi", "word": "こうえん", "before": "教授の", "client": "myime"}
-{"id": 2, "op": "learn", "type": "nasi", "word": "こうえん", "client": "myime", "candidate": {"text": "講演"}}
-```
-
-ユーザー辞書は `client` ごとに分かれます。仕組みは [docs/userdict.md](docs/userdict.md) にあります。
-
 ## ベンチマーク
 
 27 の例文で、文脈から正しい候補を先頭に出せたかを数えます (`testdata/cases.tsv`、SKK-JISYO.L、x86 4 コア)。
@@ -175,7 +163,7 @@ NEOSKKD_SHUNTI=~/.local/share/neoskkd NEOSKKD_JISYO_L=SKK-JISYO.L go test ./neos
 | パス | 中身 |
 | --- | --- |
 | `cmd/neoskkd` | サーバーと `lookup`・`bench` |
-| `protocol` | EGDP の型 (cgo なし) |
+| `protocol` | 通信の型 ([docs/protocol.md](docs/protocol.md)) |
 | `neoskkdict` | goda-skk.vim のクライアント |
 | `internal/rank` | 候補の点数 |
 | `internal/userdict` | ユーザー辞書 (操作の記録) |

@@ -163,7 +163,7 @@ neoskkd はユーザー辞書を「候補の確定・削除の操作の記録」
  ]}
 ```
 
-- `since` より後の時刻 (`t`) の操作を、記録した順に返す。0 で全部。
+- `since` より後の時刻 (`t`) の操作を、記録した順に返す。0 で全部。記録をまとめたあとは、先頭に `horizon` と `folded` (候補ごとの要約) の行が入る ([userdict.md](userdict.md))。`user_apply` はこれも受け付ける。
 - 操作のフィールド: `kind` (`confirm` か `delete`)、`ari` (送りあり)、`midashi` (`"おおi"`)、`block` (送り仮名ブロックの送り仮名、`"い"`。見出しの候補なら無し)、`word` (注釈を除いた語)、`raw` (confirm のとき、SKK-JISYO の書き方の候補 `"講演;lecture"`)、`t` (ハイブリッド論理時計のナノ秒)、`dev` (端末名)。
 - `device`: この neoskkd の端末名。
 

@@ -324,7 +324,11 @@ func (p *Peer) send(ctx context.Context, client, remote string) error {
 		return nil
 	}
 	cur := p.cursor(client, remote)
-	keep := func(op userdict.Op) bool { return op.Dev == p.Device }
+	// This device's operations (its compactions stay here: the hub has
+	// all they fold).
+	keep := func(op userdict.Op) bool {
+		return op.Dev == p.Device && (op.Kind == userdict.Confirm || op.Kind == userdict.Delete)
+	}
 	if cur.All {
 		keep = func(op userdict.Op) bool { return op.Dev != remote }
 	}

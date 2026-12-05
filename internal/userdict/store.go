@@ -55,6 +55,8 @@ type Store struct {
 	seen    string // the hash of the file as last read or written
 	entries map[string]*Entry
 	logf    *os.File
+	// recorded counts the operations since compaction was looked at.
+	recorded int
 }
 
 // DefaultStateDir is ~/.local/state/neoskkd.
@@ -90,6 +92,9 @@ func Open(opt Options) (*Store, error) {
 		return nil, err
 	}
 	s.logf = f
+	if _, err := s.compact(false); err != nil {
+		log.Printf("user dictionary %s: compact: %v", opt.Log, err)
+	}
 	if err := s.Sync(); err != nil {
 		f.Close()
 		return nil, err
@@ -157,7 +162,16 @@ func (s *Store) record(ops []Op) error {
 	if _, err := s.logf.Write(b.Bytes()); err != nil {
 		return err
 	}
-	return s.logf.Sync()
+	if err := s.logf.Sync(); err != nil {
+		return err
+	}
+	if s.recorded += len(ops); s.recorded >= checkGap {
+		s.recorded = 0
+		if _, err := s.compact(false); err != nil {
+			log.Printf("user dictionary %s: compact: %v", s.opt.Log, err)
+		}
+	}
+	return nil
 }
 
 func (s *Store) euc() bool {
@@ -316,7 +330,7 @@ func (s *Store) Apply(ops []Op) error {
 	defer s.mu.Unlock()
 	var kept []Op
 	for _, op := range ops {
-		if op.Kind != Confirm && op.Kind != Delete || op.Dev == "" {
+		if !slices.Contains([]string{Confirm, Delete, Horizon, Folded}, op.Kind) || op.Dev == "" {
 			continue
 		}
 		s.clock = max(s.clock, op.T)

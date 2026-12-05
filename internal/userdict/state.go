@@ -23,22 +23,45 @@ import (
 const (
 	Confirm = "confirm"
 	Delete  = "delete"
+	// Horizon and Folded are written by a compaction (compact.go): the
+	// operations up to the horizon, summed up by candidate.
+	Horizon = "horizon"
+	Folded  = "folded"
 )
 
-// Op is an operation on a candidate.
+// Op is an operation on a candidate, or a line of a compaction.
 type Op struct {
 	Kind string `json:"kind"`
 	// Ari: a reading with okurigana ("おおi").
 	Ari     bool   `json:"ari,omitempty"`
-	Midashi string `json:"midashi"`
+	Midashi string `json:"midashi,omitempty"`
 	// Block is the okurigana of an okuri block ("い" of [い/多/]); "" for
 	// the candidates of the entry.
 	Block string `json:"block,omitempty"`
 	// Word is the candidate without its annotation; Raw the candidate as
 	// SKK-JISYO writes it ("講演;lecture"), for Confirm.
-	Word string `json:"word"`
+	Word string `json:"word,omitempty"`
 	Raw  string `json:"raw,omitempty"`
 	Stamp
+	// H is the horizon of Horizon and Folded: the operations at or before
+	// it are summed up.
+	H *Stamp `json:"h,omitempty"`
+	// Frontier of Horizon: the latest time of each device then; Silent:
+	// the confirmations after it up to the horizon, of those before it.
+	Frontier map[string]int64 `json:"frontier,omitempty"`
+	Silent   map[string]int   `json:"silent,omitempty"`
+	// Fold of Folded: the candidate's operations up to the horizon.
+	Fold *Fold `json:"fold,omitempty"`
+}
+
+// Fold sums up the operations of a candidate up to a horizon.
+type Fold struct {
+	Last    Stamp `json:"last"`    // the latest confirmation
+	Deleted Stamp `json:"deleted"` // the latest deletion
+	// N: the confirmations after Deleted. After: the confirmations (of
+	// the entries' candidates, of any word) after Last.
+	N     int `json:"n"`
+	After int `json:"after"`
 }
 
 // Stamp orders the operations: the time (a hybrid logical clock, in
@@ -50,6 +73,13 @@ type Stamp struct {
 
 func (s Stamp) cmp(o Stamp) int { return cmp.Or(cmp.Compare(s.T, o.T), strings.Compare(s.Dev, o.Dev)) }
 
+func maxStamp(a, b Stamp) Stamp {
+	if a.cmp(b) >= 0 {
+		return a
+	}
+	return b
+}
+
 type cellKey struct {
 	ari            bool
 	midashi, block string
@@ -58,9 +88,10 @@ type cellKey struct {
 
 type cell struct {
 	raw      string
-	confirms map[Stamp]bool // every confirmation: the count is theirs
+	confirms map[Stamp]bool // those after the horizon: the count is theirs
 	last     Stamp          // the latest confirmation
 	deleted  Stamp
+	fold     Fold // those up to the horizon
 }
 
 func (c *cell) live() bool { return c.last.cmp(c.deleted) > 0 }
@@ -68,6 +99,9 @@ func (c *cell) live() bool { return c.last.cmp(c.deleted) > 0 }
 // count is the confirmations after the latest deletion.
 func (c *cell) count() int {
 	n := 0
+	if c.deleted == c.fold.Deleted {
+		n = c.fold.N // a later deletion is after all those folded
+	}
 	for s := range c.confirms {
 		if s.cmp(c.deleted) > 0 {
 			n++
@@ -79,19 +113,70 @@ func (c *cell) count() int {
 // state is the dictionary the operations make.
 type state struct {
 	cells map[cellKey]*cell
+	// horizon: the operations at or before it are in the folds.
+	horizon  Stamp
+	frontier map[string]int64
+	silent   map[string]int // see Op.Silent
 }
 
-func newState() *state { return &state{cells: map[cellKey]*cell{}} }
+func newState() *state {
+	return &state{cells: map[cellKey]*cell{}, frontier: map[string]int64{}, silent: map[string]int{}}
+}
 
-// apply merges op: a confirmation once (by its stamp), the later deletion
-// of each candidate. It reports whether the state changed.
-func (s *state) apply(op Op) bool {
-	k := cellKey{op.Ari, op.Midashi, op.Block, op.Word}
+func (s *state) cell(k cellKey) *cell {
 	c := s.cells[k]
 	if c == nil {
 		c = &cell{confirms: map[Stamp]bool{}}
 		s.cells[k] = c
 	}
+	return c
+}
+
+// apply merges op: a confirmation once (by its stamp), the later deletion
+// of each candidate, a compaction later than the state's. It reports
+// whether the state changed.
+func (s *state) apply(op Op) bool {
+	if op.Dev != "" {
+		s.frontier[op.Dev] = max(s.frontier[op.Dev], op.T)
+	}
+	switch op.Kind {
+	case Confirm, Delete:
+		if op.Stamp.cmp(s.horizon) <= 0 {
+			return false // in the folds already
+		}
+	case Horizon:
+		if op.H == nil || op.H.cmp(s.horizon) <= 0 {
+			return false
+		}
+		s.fold(*op.H)
+		for d, t := range op.Frontier {
+			s.frontier[d] = max(s.frontier[d], t)
+		}
+		s.silent = map[string]int{}
+		for d, n := range op.Silent {
+			s.silent[d] = n
+		}
+		return true
+	case Folded:
+		if op.H == nil || *op.H != s.horizon || op.Fold == nil {
+			return false
+		}
+		k := cellKey{op.Ari, op.Midashi, op.Block, op.Word}
+		c := s.cell(k)
+		if c.fold == *op.Fold {
+			return false
+		}
+		c.fold = *op.Fold
+		if c.fold.Last.cmp(c.last) > 0 {
+			c.last, c.raw = c.fold.Last, op.Raw
+		}
+		c.deleted = maxStamp(c.deleted, c.fold.Deleted)
+		return true
+	default:
+		return false
+	}
+	k := cellKey{op.Ari, op.Midashi, op.Block, op.Word}
+	c := s.cell(k)
 	switch op.Kind {
 	case Confirm:
 		if c.confirms[op.Stamp] {
@@ -109,6 +194,26 @@ func (s *state) apply(op Op) bool {
 		}
 	}
 	return false
+}
+
+// fold moves the horizon to h, whose folds come next (Folded): what is at
+// or before it is dropped, as they hold it.
+func (s *state) fold(h Stamp) {
+	s.horizon = h
+	for _, c := range s.cells {
+		c.fold = Fold{}
+		c.last = Stamp{}
+		for st := range c.confirms {
+			if st.cmp(h) <= 0 {
+				delete(c.confirms, st)
+			} else if st.cmp(c.last) > 0 {
+				c.last = st
+			}
+		}
+		if c.deleted.cmp(h) <= 0 {
+			c.deleted = Stamp{}
+		}
+	}
 }
 
 // Learned is a candidate of the user dictionary: how many times it was
@@ -129,10 +234,10 @@ type Entry struct {
 	Blocks map[string][]Learned
 }
 
-// entries are the readings of the state, by midashi ("おおi").
-func (s *state) entries() map[string]*Entry {
-	// The confirmations of the entries' candidates: one a confirmation
-	// (that of a block is the same one again, with the okurigana).
+// after are the confirmations after the horizon that count in the ages in
+// use: those of the entries' candidates (one a confirmation: that of a
+// block is the same one again, with the okurigana), in order.
+func (s *state) after() []Stamp {
 	var all []Stamp
 	for k, c := range s.cells {
 		if k.block != "" {
@@ -143,14 +248,25 @@ func (s *state) entries() map[string]*Entry {
 		}
 	}
 	slices.SortFunc(all, Stamp.cmp)
-	// since is how many confirmations are after st.
-	since := func(st Stamp) int {
-		i, found := slices.BinarySearchFunc(all, st, Stamp.cmp)
-		if found {
-			i++
-		}
-		return len(all) - i
+	return all
+}
+
+// since is how many confirmations are after c's latest.
+func (s *state) since(c *cell, all []Stamp) int {
+	if c.last == c.fold.Last {
+		// Folded: those folded after it, and all those after the horizon.
+		return c.fold.After + len(all)
 	}
+	i, found := slices.BinarySearchFunc(all, c.last, Stamp.cmp)
+	if found {
+		i++
+	}
+	return len(all) - i
+}
+
+// entries are the readings of the state, by midashi ("おおi").
+func (s *state) entries() map[string]*Entry {
+	all := s.after()
 	out := map[string]*Entry{}
 	for k, c := range s.cells {
 		if !c.live() {
@@ -161,7 +277,7 @@ func (s *state) entries() map[string]*Entry {
 			e = &Entry{Blocks: map[string][]Learned{}}
 			out[k.midashi] = e
 		}
-		l := Learned{jisyo.ParseCandidate(c.raw, strings.Contains(k.midashi, "#")), c.count(), time.Unix(0, c.last.T), since(c.last)}
+		l := Learned{jisyo.ParseCandidate(c.raw, strings.Contains(k.midashi, "#")), c.count(), time.Unix(0, c.last.T), s.since(c, all)}
 		if k.block == "" {
 			e.Candidates = append(e.Candidates, l)
 		} else {

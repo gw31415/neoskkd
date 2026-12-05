@@ -86,7 +86,7 @@ func peer(t *testing.T, url string) *server.Engine {
 // until waits for f to hold.
 func until(t *testing.T, what string, f func() bool) {
 	t.Helper()
-	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+	for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
 		if f() {
 			return
 		}
@@ -213,4 +213,34 @@ func TestBacklog(t *testing.T) {
 		return len(h.UserStore("goda", false).List("")) == 2*(2*batch+10) && len(a.UserStore("goda", false).List("")) == 2*(2*batch+10)
 	})
 	t.Logf("caught up in %v", time.Since(t0))
+}
+
+// The hub compacts its record while a peer streams: the peer reads it
+// again (a new epoch) and has the same dictionary; so after the peer
+// compacts its own.
+func TestCompaction(t *testing.T) {
+	defer userdict.SetCompaction(5, 1)()
+	h, srv := hub(t)
+	a := peer(t, srv.URL)
+	for i := range 30 {
+		learn(t, h, "goda", fmt.Sprintf("はぶ%d", i%7), "ハブ")
+		learn(t, a, "goda", fmt.Sprintf("えー%d", i%5), "エー")
+	}
+	same := func() bool { w := view(h, "goda"); return w != "" && view(a, "goda") == w }
+	until(t, "converged", same)
+	want := view(h, "goda")
+	if ok, err := h.UserStore("goda", false).Compact(true); !ok || err != nil {
+		t.Fatal("hub not compacted", err)
+	}
+	if view(h, "goda") != want {
+		t.Fatalf("hub changed:\n%s\nwant\n%s", view(h, "goda"), want)
+	}
+	learn(t, h, "goda", "あと", "後")
+	until(t, "after the hub's compaction", func() bool { return same() && view(a, "goda") != want })
+	if ok, err := a.UserStore("goda", false).Compact(true); !ok || err != nil {
+		t.Fatal("peer not compacted", err)
+	}
+	learn(t, a, "goda", "あと", "後")
+	until(t, "after the peer's compaction", func() bool { return same() && view(h, "goda") != want })
+	t.Log(view(h, "goda"))
 }

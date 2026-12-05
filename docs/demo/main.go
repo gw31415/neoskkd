@@ -15,6 +15,9 @@ func main() {
 		Dictionaries:   []engine.Dictionary{engine.Prefer(nd)},
 		UserDictionary: "/home/user/demo-data/handoff/user-jisyo.utf8",
 		OrderFile:      "/home/user/demo-data/handoff/order",
+		// ▽▼ は曖昧幅で隣の文字に重なるので、dotfiles と同じ半角の三角にする
+		MarkerHenkan:       new("▹"),
+		MarkerHenkanSelect: new("▸"),
 	})
 	if err != nil {
 		log.Fatal(err)

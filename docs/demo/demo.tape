@@ -26,7 +26,8 @@ Sleep 800ms
 Type "Kinjo " Sleep 500ms Type "noKouen " Sleep 1s
 Type "deAsoBu." Sleep 400ms
 Type "Kyouju " Sleep 500ms Type "noKouen " Sleep 1s
-Type "woKiKu" Sleep 600ms Type "." Sleep 400ms
+Type "woKiKu" Sleep 600ms
+Type "." Sleep 400ms
 Type "Gekidan " Sleep 500ms Type "noKouen " Sleep 1s
 Type "woMiRu." Sleep 400ms
 Enter

@@ -27,6 +27,17 @@ goda-skk.vim ── Unix ソケット ──▶ neoskkd ─┬─ SKK 辞書 (my
 - [x] ユーザー辞書を操作の記録 (CRDT) として持つ: 端末ごとの操作をどの順で混ぜても同じ辞書になる
 - [x] ユーザー辞書の CRDT 同期: 端末どうしが tailnet の中で操作をすぐ送り合い (つなぎっぱなしのストリーム、ポーリングなし)、同じ辞書に収束する (`--sync-listen` / `--sync-peer`、[docs/sync.md](docs/sync.md))
 
+## クライアント
+
+neoskkd は SKK の入力メソッドから Unix ソケットで引かれます (プロトコルは [EGDP](docs/protocol.md))。今つながるのは次の 2 つです。
+
+| クライアント | 環境 | 中身 |
+| --- | --- | --- |
+| [goda-skk.vim](https://github.com/Shougo/goda-skk.vim) | Vim / Neovim | Shougo さんの、Go で書いて Go で設定する SKK (skkeleton の後継)。設定モジュールで `neoskkdict` を辞書にする ([下](#goda-skkvim-から使う)) |
+| [amacSKK](https://github.com/gw31415/amacSKK) | macOS | [macSKK](https://github.com/mtgto/macSKK) (mtgto さんの macOS 用 SKK) のフォーク。ユーザー辞書を neoskkd に任せ、変換・補完・単語登録・削除を EGDP で送る。`brew install gw31415/tap/amacskk` |
+
+本家の macSKK は neoskkd を引きません (EGDP を話すのは amacSKK だけ)。amacSKK は本家の最新リリースに差分を 1 コミット載せて追いかけています。
+
 ## 候補の点数
 
 読み $y$ の候補 $c$ ごとに、まず文脈を使わない事前の点数を付けます。
@@ -178,5 +189,7 @@ NEOSKKD_SHUNTI=~/.local/share/neoskkd NEOSKKD_JISYO_L=SKK-JISYO.L go test ./neos
 | `internal/server` | ソケットのサーバー |
 
 ## ライセンス
+
+neoskkd は [Apache License 2.0](LICENSE) です。
 
 同梱の [shuntelligence のエンジン](third_party/shuntelligence) と [llama.cpp](https://github.com/ggml-org/llama.cpp) は MIT です。モデルと辞書はリポジトリに含めず、`make models` で取ります (shuntelligence のモデルは MIT、変換用の辞書は MIT と Mozc の BSD-3-Clause / IPAdic)。

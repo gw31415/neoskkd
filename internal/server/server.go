@@ -431,6 +431,9 @@ func (e *Engine) lookup(req protocol.Request) protocol.Response {
 	if err != nil {
 		log.Printf("%s: %v (the priors only)", req.Word, err)
 	}
+	if res.Late {
+		log.Printf("the model took longer than %v (the priors only)", e.order().Budget())
+	}
 	n := len(res.Candidates)
 	if req.N > 0 {
 		n = min(n, req.N)

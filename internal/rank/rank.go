@@ -55,6 +55,12 @@ type Params struct {
 	MaxLeft  int     // characters of the sentence used (40)
 	// Always scores even without text before (neoskkd bench).
 	Always bool
+	// Budget, if not 0, is how long Rank waits for the model: past it,
+	// Rank gives the order of the priors (Result.Late), and the model
+	// finishes in the background. When the memory is short, the pages of
+	// the model may be swapped out, and a lookup can take seconds: a
+	// client that gives up waiting would then have no candidates at all.
+	Budget time.Duration
 }
 
 // Ranker orders candidates (by their priors only without a Scorer).
@@ -85,6 +91,9 @@ func New(s Scorer, p Params) *Ranker {
 	}
 	return &Ranker{s: s, p: p}
 }
+
+// Budget is Params.Budget.
+func (r *Ranker) Budget() time.Duration { return r.p.Budget }
 
 // From is where a candidate came from.
 type From string
@@ -140,6 +149,9 @@ type Result struct {
 	// Sentence is the text before used ("" when not scored).
 	Sentence string
 	Model    time.Duration
+	// Late is set when the model did not answer within Params.Budget:
+	// the candidates are in the order of the priors.
+	Late bool
 }
 
 // SentenceEnds end a sentence.
@@ -262,7 +274,11 @@ func (r *Ranker) Rank(q Query, cands []Source) (Result, error) {
 	if len(scorable) < 2 {
 		return res, nil
 	}
-	lms, d, err := r.s.Score(left, q.After, variants)
+	lms, d, late, err := r.score(left, q.After, variants)
+	if late {
+		res.Late = true
+		return res, nil
+	}
 	if err != nil {
 		return res, err
 	}
@@ -297,4 +313,31 @@ func (r *Ranker) Rank(q Query, cands []Source) (Result, error) {
 	}
 	res.Sure = left != "" && head[0].Scored && head[0].Score-head[1].Score >= r.p.Margin
 	return res, nil
+}
+
+// score asks the model, waiting at most Params.Budget (late: it did not
+// answer in time; its answer is then dropped).
+func (r *Ranker) score(left, right string, variants [][]Variant) (lms []float64, d time.Duration, late bool, err error) {
+	if r.p.Budget <= 0 {
+		lms, d, err = r.s.Score(left, right, variants)
+		return lms, d, false, err
+	}
+	type answer struct {
+		lms []float64
+		d   time.Duration
+		err error
+	}
+	ch := make(chan answer, 1)
+	go func() {
+		lms, d, err := r.s.Score(left, right, variants)
+		ch <- answer{lms, d, err}
+	}()
+	t := time.NewTimer(r.p.Budget)
+	defer t.Stop()
+	select {
+	case a := <-ch:
+		return a.lms, a.d, false, a.err
+	case <-t.C:
+		return nil, 0, true, nil
+	}
 }

@@ -130,3 +130,34 @@ func TestMerge(t *testing.T) {
 		t.Errorf("%+v", res.Candidates)
 	}
 }
+
+// slow is a model that answers after a while.
+type slow struct{ d time.Duration }
+
+func (s slow) Score(_, _ string, vs [][]Variant) ([]float64, time.Duration, error) {
+	time.Sleep(s.d)
+	out := make([]float64, len(vs))
+	out[len(out)-1] = 100 // the last first
+	return out, s.d, nil
+}
+
+func TestRankBudget(t *testing.T) {
+	q := Query{Reading: "かんじ", Before: "大事な"}
+	cs := cands("漢字", "幹事", "感じ")
+	r := New(slow{200 * time.Millisecond}, Params{Budget: 20 * time.Millisecond})
+	t0 := time.Now()
+	res, err := r.Rank(q, cs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if el := time.Since(t0); el > 150*time.Millisecond {
+		t.Errorf("waited %v for a budget of 20ms", el)
+	}
+	if !res.Late || first(res) != "漢字" || res.Candidates[0].HasScore {
+		t.Errorf("late=%v first=%s: want the order of the priors", res.Late, first(res))
+	}
+	r = New(slow{0}, Params{Budget: time.Second})
+	if res, _ := r.Rank(q, cs); res.Late || first(res) != "感じ" {
+		t.Errorf("late=%v first=%s: want the model's order in time", res.Late, first(res))
+	}
+}

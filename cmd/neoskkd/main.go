@@ -189,6 +189,7 @@ func serve(args []string) error {
 	var syncAllow list
 	fs.Var(&syncAllow, "sync-allow", "addresses allowed to sync, as CIDR (repeat; default: those of Tailscale and the loopback)")
 	var peers list
+	budget := fs.Duration("budget", 400*time.Millisecond, "how long a lookup waits for the model; past it, the candidates come in the order of the dictionaries and the user dictionary (0: wait for it). Clients give up after about 1s (amacSKK)")
 	fs.Var(&peers, "sync-peer", "sync the user dictionaries with the neoskkd serving at this URL (\"http://oci:1179\"; repeat for more), as they change")
 	fs.Parse(args)
 
@@ -284,7 +285,9 @@ func serve(args []string) error {
 			log.Printf("model: %v (the order of the dictionaries only)", err)
 			return
 		}
-		e.SetRanker(rank.New(m, c.rankParams(false)), modelName(c.model))
+		p := c.rankParams(false)
+		p.Budget = *budget
+		e.SetRanker(rank.New(m, p), modelName(c.model))
 	}()
 	return e.Serve(ctx, l)
 }

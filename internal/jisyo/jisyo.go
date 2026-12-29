@@ -23,7 +23,7 @@ type File struct {
 	lines []line
 	table []uint32 // index+1 in lines of the first line of a key, 0 for none
 
-	// sorted are the indexes in lines of the first lines of the keys
+	// sorted are the indexes in lines of the last lines of the keys
 	// without okurigana, sorted by key, for completion (made once asked).
 	sortOnce sync.Once
 	sorted   []uint32
@@ -123,21 +123,17 @@ func (d *File) buildIndex() {
 		size <<= 1
 	}
 	d.table = make([]uint32, size)
-	tail := make([]uint32, len(d.lines))
+
 	mask := uint64(size - 1)
-	for i := range d.lines {
+	// Prepend in reverse order so duplicate entries stay in file order
+	// without a temporary tail pointer for every line.
+	for i := len(d.lines) - 1; i >= 0; i-- {
 		k := d.key(d.lines[i])
 		for h := hash(k) & mask; ; h = (h + 1) & mask {
 			j := d.table[h]
-			if j == 0 {
+			if j == 0 || bytes.Equal(d.key(d.lines[j-1]), k) {
+				d.lines[i].next = j
 				d.table[h] = uint32(i + 1)
-				tail[i] = uint32(i + 1)
-				break
-			}
-			if bytes.Equal(d.key(d.lines[j-1]), k) {
-				t := tail[j-1]
-				d.lines[t-1].next = uint32(i + 1)
-				tail[j-1] = uint32(i + 1)
 				break
 			}
 		}
@@ -192,16 +188,22 @@ func (d *File) Lookup(midashi string) (Entry, bool) {
 	return out, len(out.Candidates) > 0 || len(out.Blocks) > 0
 }
 
-// PrepareComplete sorts the keys for Complete, if not yet: it takes a few
-// seconds for myhugejisyo, which a server does after it starts.
+// PrepareComplete sorts the keys for Complete, once, after server startup.
 func (d *File) PrepareComplete() {
 	d.sortOnce.Do(func() {
-		for _, j := range d.table {
-			if j == 0 {
-				continue
+		// The last line of each chain has the same key as its head.
+		// Walking in file order preserves runs of already sorted keys.
+		eligible := func(l line) bool { return l.next == 0 && !hasOkuri(d.key(l)) }
+		n := 0
+		for _, l := range d.lines {
+			if eligible(l) {
+				n++
 			}
-			if _, okuri := SplitMidashi(string(d.key(d.lines[j-1]))); okuri == "" {
-				d.sorted = append(d.sorted, j-1)
+		}
+		d.sorted = make([]uint32, 0, n)
+		for i, l := range d.lines {
+			if eligible(l) {
+				d.sorted = append(d.sorted, uint32(i))
 			}
 		}
 		slices.SortFunc(d.sorted, func(a, b uint32) int { return bytes.Compare(d.key(d.lines[a]), d.key(d.lines[b])) })

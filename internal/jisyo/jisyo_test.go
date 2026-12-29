@@ -72,6 +72,9 @@ func TestFileUnsorted(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer d.Close()
+	if got := d.Complete("", 0); !slices.Equal(got, []string{"かんじ", "こうえん"}) {
+		t.Fatalf("completions %q", got)
+	}
 	e, ok := d.Lookup("こうえん")
 	if !ok || !slices.Equal(words(e.Candidates), []string{"公園", "講演", "公演"}) {
 		t.Errorf("%+v", e)

@@ -54,19 +54,22 @@ func (e *Entry) Midashi() string { return e.Reading + e.Okuri }
 // of its okurigana: "おおi" → "おお", "i". A key of ASCII only ("file") or
 // one ending with ">" (a prefix) has none.
 func SplitMidashi(m string) (reading, okuri string) {
-	if len(m) < 2 {
-		return m, ""
-	}
-	last := m[len(m)-1]
-	if last >= 'a' && last <= 'z' {
-		rest := m[:len(m)-1]
-		for _, r := range rest {
-			if r >= 0x80 {
-				return rest, string(last)
-			}
-		}
+	if hasOkuri(m) {
+		return m[:len(m)-1], string(m[len(m)-1])
 	}
 	return m, ""
+}
+
+func hasOkuri[T string | []byte](m T) bool {
+	if len(m) < 2 || m[len(m)-1] < 'a' || m[len(m)-1] > 'z' {
+		return false
+	}
+	for i := 0; i < len(m)-1; i++ {
+		if m[i] >= 0x80 {
+			return true
+		}
+	}
+	return false
 }
 
 // ParseLine parses a line of SKK-JISYO: "おおi /多/大/[い/多/]/". ok is false

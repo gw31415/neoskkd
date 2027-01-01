@@ -44,18 +44,18 @@ func (l *list) Set(s string) error { *l = append(*l, s); return nil }
 
 // common are the flags of serve and bench.
 type common struct {
-	backend, model    string
-	lex, variants     string
-	pre, rightContext string
-	dicts             list
-	gpuLayers         int
-	threads           int
-	topK, k           int
-	wRank, margin     float64
-	wUser             float64
-	halfLife          int
-	scale             float64
-	verbose, llamaV   bool
+	backend, model  string
+	lex, variants   string
+	pre             string
+	dicts           list
+	gpuLayers       int
+	threads         int
+	topK, k         int
+	wRank, margin   float64
+	wUser           float64
+	halfLife        int
+	scale           float64
+	verbose, llamaV bool
 }
 
 func (c *common) flags(fs *flag.FlagSet) {
@@ -70,11 +70,10 @@ func (c *common) flags(fs *flag.FlagSet) {
 	fs.IntVar(&c.threads, "threads", 0, "threads of the CPU (0: llama.cpp's default)")
 	fs.IntVar(&c.topK, "top-k", 12, "candidates scored, from the first")
 	fs.Float64Var(&c.wRank, "w-rank", 1.0, "weight of the order of the dictionaries")
-	fs.Float64Var(&c.wUser, "w-user", 1.5, "weight of the confirmations of the user dictionary")
+	fs.Float64Var(&c.wUser, "w-user", 1.6, "weight of the confirmations of the user dictionary")
 	fs.IntVar(&c.halfLife, "half-life", 1000, "the bonus of a confirmation halves after this many confirmations of other words")
 	fs.Float64Var(&c.margin, "margin", 2.0, "the first is sure when its score exceeds the second's by this")
 	fs.StringVar(&c.pre, "pre", "olmo", `the pre-tokenizer of the model ("-" for that of the file)`)
-	fs.StringVar(&c.rightContext, "right-context", "auto", "whether the model uses the text after (auto: by the name, zenz-v3.2 and later)")
 	fs.BoolVar(&c.verbose, "v", false, "log every lookup (with the text before it)")
 	fs.BoolVar(&c.llamaV, "llama-log", false, "let llama.cpp log")
 }
@@ -96,7 +95,6 @@ func (c *common) openDicts() (jisyo.Dicts, error) {
 // scorer is a model loaded.
 type scorer interface {
 	rank.Scorer
-	RightContext() bool
 	Close()
 }
 
@@ -287,6 +285,7 @@ func serve(args []string) error {
 		}
 		p := c.rankParams(false)
 		p.Budget = *budget
+		p.Phrases = jisyo.IndexPhrases(ds)
 		e.SetRanker(rank.New(m, p), modelName(c.model))
 	}()
 	return e.Serve(ctx, l)
@@ -356,7 +355,7 @@ func bench(args []string) error {
 	var c common
 	c.flags(fs)
 	cases := fs.String("cases", "testdata/cases.tsv", "the cases")
-	always := fs.Bool("always", true, "score the cases without text before too (as the prototype's bench)")
+	always := fs.Bool("always", false, "score the cases without text before too (as the prototype's bench)")
 	repeat := fs.Int("repeat", 1, "rounds (the times are of all)")
 	fs.Parse(args)
 	cs, err := readCases(*cases)
@@ -372,12 +371,10 @@ func bench(args []string) error {
 		return err
 	}
 	defer m.Close()
-	r := rank.New(m, c.rankParams(*always))
-	right := "使わない"
-	if m.RightContext() {
-		right = "使う"
-	}
-	fmt.Printf("== %s  (右文脈: %s)\n", filepath.Base(c.model), right)
+	p := c.rankParams(*always)
+	p.Phrases = jisyo.IndexPhrases(ds)
+	r := rank.New(m, p)
+	fmt.Printf("== %s (前文のみ)\n", filepath.Base(c.model))
 	ok, dictOK, n, sure, sureOK := 0, 0, 0, 0, 0
 	var times []time.Duration
 	for round := range *repeat {
@@ -388,7 +385,7 @@ func bench(args []string) error {
 				fmt.Printf("  -- %s: 辞書に無い\n", bc.midashi)
 				continue
 			}
-			q := rank.Query{Before: bc.left, After: bc.right, Okuri: bc.okuri}
+			q := rank.Query{Before: bc.left, Okuri: bc.okuri}
 			q.Reading, q.Consonant = jisyo.SplitMidashi(bc.midashi)
 			t0 := time.Now()
 			res, err := r.Rank(q, cands)

@@ -169,7 +169,7 @@ func TestLearn(t *testing.T) {
 	if r := e.Handle(protocol.Request{Op: "user_list", Client: "macskk"}); r.Error != "" || len(r.Entries) != 0 {
 		t.Errorf("%+v", r)
 	}
-	// The third of the dictionary comes first after two confirmations (1.5·log 3 > log 3).
+	// The third of the dictionary comes first after two confirmations (1.6·log 3 > log 3).
 	for range 2 {
 		ask(protocol.Request{Op: "learn", Type: "nasi", Word: "こうえん", Client: "macskk", Candidate: &protocol.Candidate{Text: "講演", Annotation: "lecture"}})
 	}
@@ -236,5 +236,47 @@ func TestNoUserAndReverse(t *testing.T) {
 	}
 	if r := e.Handle(protocol.Request{Op: "reverse", Client: "macskk"}); r.Error == "" {
 		t.Error("no candidate: no error")
+	}
+}
+
+type precedingOnly struct{ fake }
+
+func (m precedingOnly) Score(left, right string, vs [][]rank.Variant) ([]float64, time.Duration, error) {
+	if right != "" {
+		panic("unexpected following text")
+	}
+	return m.fake.Score(left, right, vs)
+}
+
+func TestPhraseLookup(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "dict")
+	data := "たいしょう /対象/大将/対称/\nさゆうたいしょう /左右対称;図形/\nうだいしょう /右大将/\nかk /書/掻/\nあせをかく /汗をかく/汗を掻く/\n"
+	if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+	d, err := jisyo.Open(path, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	ds := jisyo.Dicts{d}
+	e := &Engine{Dicts: ds}
+	m := precedingOnly{fake{"対象": 0, "大将": 2, "対称": -1, "書く": 0, "掻く": -2, "書き": 0, "掻き": -2}}
+	e.SetRanker(rank.New(m, rank.Params{Phrases: jisyo.IndexPhrases(ds)}), "test")
+	for _, tc := range []struct{ before, word, okuri, want string }{
+		{"この図形は左右", "たいしょう", "", "対称"},
+		{"右", "たいしょう", "", "大将"},
+		{"左右。", "たいしょう", "", "対象"},
+		{"汗を", "かk", "く", "掻"},
+		{"汗を", "かk", "き", "書"},
+	} {
+		req := protocol.Request{Op: "lookup", Before: tc.before, After: "後続の文", Word: tc.word, Okuri: tc.okuri, NoUser: true}
+		if tc.okuri != "" {
+			req.Type = "ari"
+		}
+		r := e.Handle(req)
+		if len(r.Candidates) == 0 || r.Candidates[0].Text != tc.want {
+			t.Errorf("%+v: %+v", tc, r)
+		}
 	}
 }

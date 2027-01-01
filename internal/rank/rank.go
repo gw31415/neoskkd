@@ -10,7 +10,7 @@
 // order of their priors; the first TopK of them, with the text before, are
 // ordered by
 //
-//	score = lm + prior
+//	score = lm + prior/2 + phrase bonus
 //
 // where lm is the log probability of the candidate after the current
 // sentence of the text before. A word learned is so not first whatever the
@@ -45,9 +45,10 @@ type Scorer interface {
 
 // Params are the settings of a Ranker.
 type Params struct {
-	TopK  int     // candidates scored (12)
-	WRank float64 // weight of the order of the dictionaries (1.0)
-	WUser float64 // weight of the confirmations (1.5)
+	Phrases *jisyo.Phrases // complete expressions in the system dictionaries
+	TopK    int            // candidates scored (12)
+	WRank   float64        // weight of the order of the dictionaries (1.0)
+	WUser   float64        // weight of the confirmations (1.6)
 	// HalfLife is how many confirmations of other words halve the bonus
 	// of one (1000).
 	HalfLife int
@@ -78,7 +79,7 @@ func New(s Scorer, p Params) *Ranker {
 		p.WRank = 1.0
 	}
 	if p.WUser == 0 {
-		p.WUser = 1.5
+		p.WUser = 1.6
 	}
 	if p.HalfLife <= 0 {
 		p.HalfLife = 1000
@@ -138,8 +139,8 @@ type Query struct {
 	Reading, Consonant string
 	// Okuri is the okurigana typed ("い"), "" when unknown.
 	Okuri string
-	// Before is the text before the reading, After that after it.
-	Before, After string
+	// Before is the text before the reading.
+	Before string
 }
 
 // Result is the order of the candidates.
@@ -274,7 +275,7 @@ func (r *Ranker) Rank(q Query, cands []Source) (Result, error) {
 	if len(scorable) < 2 {
 		return res, nil
 	}
-	lms, d, late, err := r.score(left, q.After, variants)
+	lms, d, late, err := r.score(left, variants)
 	if late {
 		res.Late = true
 		return res, nil
@@ -302,8 +303,16 @@ func (r *Ranker) Rank(q Query, cands []Source) (Result, error) {
 		rank int
 	}
 	ks := make([]keyed, len(head))
+	prefix := []rune(left)
 	for i, c := range head {
-		c.Score = c.LM + c.Prior
+		// Frequent confirmations in other contexts should not drown out
+		// the current sentence. Keep full priors on the unscored path.
+		c.Score = c.LM + c.Prior/2
+		// A whole dictionary expression is strong evidence, but still let
+		// the model overrule it. Never guess a missing okurigana here.
+		if c.Scored && (q.Consonant == "" || q.Okuri != "") && r.p.Phrases.Matches(prefix, c.Word+q.Okuri, q.Reading+q.Okuri) {
+			c.Score += 5
+		}
 		c.HasScore = true
 		ks[i] = keyed{c, i}
 	}
@@ -317,9 +326,9 @@ func (r *Ranker) Rank(q Query, cands []Source) (Result, error) {
 
 // score asks the model, waiting at most Params.Budget (late: it did not
 // answer in time; its answer is then dropped).
-func (r *Ranker) score(left, right string, variants [][]Variant) (lms []float64, d time.Duration, late bool, err error) {
+func (r *Ranker) score(left string, variants [][]Variant) (lms []float64, d time.Duration, late bool, err error) {
 	if r.p.Budget <= 0 {
-		lms, d, err = r.s.Score(left, right, variants)
+		lms, d, err = r.s.Score(left, "", variants)
 		return lms, d, false, err
 	}
 	type answer struct {
@@ -329,7 +338,7 @@ func (r *Ranker) score(left, right string, variants [][]Variant) (lms []float64,
 	}
 	ch := make(chan answer, 1)
 	go func() {
-		lms, d, err := r.s.Score(left, right, variants)
+		lms, d, err := r.s.Score(left, "", variants)
 		ch <- answer{lms, d, err}
 	}()
 	t := time.NewTimer(r.p.Budget)

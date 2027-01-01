@@ -46,7 +46,7 @@ func TestRank(t *testing.T) {
 	if first(res) != "講演" || !res.Sure || left != "教授の" {
 		t.Errorf("%+v left %q", res, left)
 	}
-	// The order of the dictionaries counts: 公園 -5, 講演 -0.1-log 2, 公演 -3-log 3.
+	// The order of the dictionaries counts: 公園 -5, 講演 -0.1-(log 2)/2, 公演 -3-(log 3)/2.
 	if res.Candidates[1].Word != "公演" {
 		t.Errorf("second %q", res.Candidates[1].Word)
 	}
@@ -112,7 +112,7 @@ func TestMerge(t *testing.T) {
 	}
 	// Without the model: by the priors. 好園, only in the user dictionary
 	// (registered), first; 公演 confirmed twice now goes up past 公園
-	// (1.5·log 3 − log 3 > 0); 孔園, two half-lives of use ago, does not pass 講演.
+	// (1.6·log 3 − log 3 > 0); 孔園, two half-lives of use ago, does not pass 講演.
 	r := New(nil, Params{})
 	res, _ := r.Rank(Query{Reading: "こうえん", Before: "教授の"}, m)
 	var got []string
@@ -159,5 +159,18 @@ func TestRankBudget(t *testing.T) {
 	r = New(slow{0}, Params{Budget: time.Second})
 	if res, _ := r.Rank(q, cs); res.Late || first(res) != "感じ" {
 		t.Errorf("late=%v first=%s: want the model's order in time", res.Late, first(res))
+	}
+}
+
+func TestFrequentAlternative(t *testing.T) {
+	var left string
+	r := New(fake{map[string]float64{"公園": -3.5, "講演": 0}, &left}, Params{})
+	cs := cands("公園", "講演")
+	cs[0].Count = 20
+	for before, want := range map[string]string{"教授の": "講演", "": "公園", "前の文。": "公園"} {
+		res, err := r.Rank(Query{Reading: "こうえん", Before: before}, cs)
+		if err != nil || first(res) != want {
+			t.Errorf("%q: got %+v %v", before, res, err)
+		}
 	}
 }

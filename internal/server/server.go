@@ -316,7 +316,7 @@ func (e *Engine) Handle(req protocol.Request) protocol.Response {
 // Features of this server.
 var Features = []string{
 	protocol.FeatureLookup, protocol.FeatureOkuri, protocol.FeatureAnnotation,
-	protocol.FeatureClient, protocol.FeatureAfter, protocol.FeatureComplete,
+	protocol.FeatureClient, protocol.FeatureComplete,
 	protocol.FeatureUserOps, protocol.FeatureLearn, protocol.FeatureUserList,
 	protocol.FeatureNoUser, protocol.FeatureReverse,
 }
@@ -408,7 +408,7 @@ func (e *Engine) health(req protocol.Request) protocol.Response {
 func (e *Engine) lookup(req protocol.Request) protocol.Response {
 	t0 := time.Now()
 	resp := protocol.Response{ID: req.ID}
-	q := rank.Query{Okuri: req.Okuri, Before: req.Before, After: req.After}
+	q := rank.Query{Okuri: req.Okuri, Before: req.Before}
 	switch req.Type {
 	case protocol.TypeNasi, "":
 		q.Reading = req.Word

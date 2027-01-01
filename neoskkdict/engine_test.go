@@ -132,7 +132,7 @@ func startServer(t *testing.T, args ...string) (socket string, stop func()) {
 		t.Fatalf("build: %v\n%s", err, out)
 	}
 	socket = filepath.Join(tmp, "neoskkd.sock")
-	cmd := exec.Command(bin, "--socket", socket, "--model", filepath.Join(dir, "shuntelligence-open-S9.bin"), "--dict", jisyoL)
+	cmd := exec.Command(bin, "--socket", socket, "--state", filepath.Join(tmp, "state"), "--model", filepath.Join(dir, "shuntelligence-open-S9.bin"), "--dict", jisyoL)
 	cmd.Args = append(cmd.Args, args...)
 	stderr, _ := cmd.StderrPipe()
 	if err := cmd.Start(); err != nil {
@@ -188,7 +188,15 @@ func TestEngine(t *testing.T) {
 
 	// Completion from the dictionaries of neoskkd.
 	es, err := nd.Complete(context.Background(), "こうえんか")
-	if err != nil || len(es) == 0 || es[0].Word != "こうえんかい" {
+	// Larger dictionaries may contain other keys before こうえんかい.
+	found := false
+	for _, entry := range es {
+		if entry.Word == "こうえんかい" {
+			found = true
+			break
+		}
+	}
+	if err != nil || !found {
 		t.Errorf("complete: %+v %v", es, err)
 	}
 
@@ -210,7 +218,7 @@ func TestEngine(t *testing.T) {
 func TestEngineUserDict(t *testing.T) {
 	tmp := t.TempDir()
 	user := filepath.Join(tmp, "user-jisyo")
-	socket, _ := startServer(t, "--take-user-dict", "goda="+user, "--state", filepath.Join(tmp, "state"))
+	socket, _ := startServer(t, "--take-user-dict", "goda="+user)
 	nd := neoskkdict.New(neoskkdict.Params{Socket: socket})
 	ctx := context.Background()
 	// ops waits until neoskkd has the operations after since ("kind

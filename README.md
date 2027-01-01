@@ -74,6 +74,8 @@ $\mathrm{lm}$ はモデルごとに次のとおりです。
 - **shuntelligence:** 文脈付きで読みを変換した上位 40 経路のうち、候補と同じ表記の経路のコストを $-1/1000$ 倍したもの (`--scale`)。経路に無い候補は、いちばん悪い経路より 2 低い。
 - **zenz:** 候補の対数確率。
 
+`--refine` を指定すると、shuntelligence の採点後に首位との差が 6 点未満の通常候補が複数あるとき、Zenz でも比較します。Zenz に渡すのは前文・読み・各候補の表記です。候補の末尾までの対数確率が比較対象の最大値から $d$ だけ低ければ、上の点数から $\min(6, 1.5d)$ を引きます。したがって、6 点以上離れた候補が逆転することはありません。両モデルは同じ時間制限を共有し、再採点が間に合わないときは最初の採点を使います。
+
 たとえば 1 回確定した直後の語は $1.6 \log 2 \approx 1.11$ の加点です。文脈が無ければ辞書の 3 番目までの語は先頭に上がりますが、文脈があってモデルが別の語を強く推すときはモデルが勝ちます。
 
 ## はじめかた
@@ -101,6 +103,10 @@ bin/neoskkd lookup --before 薬が --okuri く きk
 
 ```sh
 git submodule update --init && make llama && make zenz   # llama.cpp b13005 を静的リンク
+ZENZ=refine make models
+bin/neoskkd --model ~/.local/share/neoskkd/shuntelligence-open-S9.bin \
+  --refine ~/.local/share/neoskkd/zenz-v3.2-small-Q5_K_M.gguf --dict ...
+# zenz 単独で使うとき
 ZENZ=1 make models
 bin/neoskkd --backend zenz --model ~/.local/share/neoskkd/sweet-zenz-v1.2-small-Q8_0.gguf --dict ...
 ```
@@ -113,6 +119,7 @@ bin/neoskkd --backend zenz --model ~/.local/share/neoskkd/sweet-zenz-v1.2-small-
 | --- | --- |
 | `--dict PATH` | SKK 辞書 (くり返せる。前のものが優先) |
 | `--model PATH` | モデル。shuntelligence は同じフォルダの `kkc_lex_clean.bin` も使う |
+| `--refine PATH` | shunti の上位候補を [Zenz v3.2 Small](https://huggingface.co/Miwa-Keita/zenz-v3.2-small-gguf) (CC BY-SA 4.0) で再採点。llama ビルド用 |
 | `--backend shunti\|zenz` | モデルの種類 (既定 `shunti`) |
 | `--socket PATH` | ソケット (既定 `$XDG_RUNTIME_DIR/neoskkd.sock`) |
 | `--state DIR` | ユーザー辞書の記録の置き場所 (既定 `~/.local/state/neoskkd`) |

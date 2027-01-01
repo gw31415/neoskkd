@@ -174,3 +174,38 @@ func TestFrequentAlternative(t *testing.T) {
 		}
 	}
 }
+
+func TestRefine(t *testing.T) {
+	var baseLeft, secondLeft string
+	primary := fake{map[string]float64{"A": 0, "B": -1, "C": -9}, &baseLeft}
+	second := fake{map[string]float64{"A": -4, "B": 0, "C": 0}, &secondLeft}
+	cs := cands("A", "B", "C")
+	cs[0].Count = 20
+	r := New(primary, Params{Refine: second})
+	for _, before := range []string{"", "前文。"} {
+		res, err := r.Rank(Query{Before: before}, cs)
+		if err != nil || first(res) != "A" || res.Candidates[0].HasScore || secondLeft != "" {
+			t.Fatalf("%q: %+v %v", before, res, err)
+		}
+	}
+	res, err := r.Rank(Query{Before: "前文。左"}, cs)
+	if err != nil || first(res) != "B" || secondLeft != "左" || baseLeft != secondLeft {
+		t.Fatalf("%+v %v", res, err)
+	}
+	secondLeft = ""
+	primary.lm["B"] = -20
+	res, err = r.Rank(Query{Before: "左"}, cs)
+	if err != nil || first(res) != "A" || secondLeft != "" {
+		t.Fatalf("uncontested: %+v %v", res, err)
+	}
+}
+
+func TestRefineTimeoutKeepsFirstPass(t *testing.T) {
+	var left string
+	primary := fake{map[string]float64{"A": -1, "B": 0, "C": -2}, &left}
+	r := New(primary, Params{Refine: slow{200 * time.Millisecond}, Budget: 30 * time.Millisecond})
+	res, err := r.Rank(Query{Before: "左"}, cands("A", "B", "C"))
+	if err != nil || res.Late || !res.Candidates[0].Scored || first(res) != "B" {
+		t.Fatalf("%+v %v", res, err)
+	}
+}

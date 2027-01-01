@@ -10,10 +10,12 @@ package zenz
 
 /*
 #cgo CFLAGS: -I${SRCDIR}/../../third_party/llama.cpp/include -I${SRCDIR}/../../third_party/llama.cpp/ggml/include -Wno-deprecated-declarations
-#cgo LDFLAGS: -L${SRCDIR}/../../third_party/llama.cpp/build/src -L${SRCDIR}/../../third_party/llama.cpp/build/ggml/src
-#cgo LDFLAGS: -lllama -lggml -lggml-cpu -lggml-base -lm
+#cgo !llama_shared LDFLAGS: -L${SRCDIR}/../../third_party/llama.cpp/build/src -L${SRCDIR}/../../third_party/llama.cpp/build/ggml/src
+#cgo !llama_shared LDFLAGS: -lllama -lggml -lggml-cpu -lggml-base -lm
+#cgo llama_shared LDFLAGS: -lllama -lggml -lggml-base
+#cgo linux,llama_shared CFLAGS: -DZM_DYNAMIC_CPU
 #cgo linux LDFLAGS: -lstdc++ -lpthread -ldl
-#cgo darwin LDFLAGS: -L${SRCDIR}/../../third_party/llama.cpp/build/ggml/src/ggml-metal -lggml-metal -lc++ -framework Foundation -framework Metal -framework MetalKit
+#cgo darwin,!llama_shared LDFLAGS: -L${SRCDIR}/../../third_party/llama.cpp/build/ggml/src/ggml-metal -lggml-metal -lc++ -framework Foundation -framework Metal -framework MetalKit
 
 #include <stdlib.h>
 #include <string.h>
@@ -23,7 +25,13 @@ static void zm_quiet(enum ggml_log_level level, const char *text, void *data) {}
 
 static void zm_init(int verbose) {
 	if (!verbose) llama_log_set(zm_quiet, NULL);
-	llama_backend_init();
+#ifdef ZM_DYNAMIC_CPU
+        // Release builds on Linux ship the CPU kernels as separate plugins.
+        // Never search the current working directory for shared objects.
+        const char *dir = getenv("NEOSKKD_GGML_DIR");
+        if (dir && dir[0] == '/') ggml_backend_load_all_from_path(dir);
+#endif
+        llama_backend_init();
 }
 
 // zm_load reads the model, its pre-tokenizer read as olmo: the gguf of zenz

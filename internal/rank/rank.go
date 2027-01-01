@@ -18,7 +18,6 @@
 package rank
 
 import (
-	"cmp"
 	"math"
 	"slices"
 	"strings"
@@ -45,6 +44,8 @@ type Scorer interface {
 
 // Params are the settings of a Ranker.
 type Params struct {
+	// Refine optionally scores close alternatives with a second model.
+	Refine  Scorer
 	Phrases *jisyo.Phrases // complete expressions in the system dictionaries
 	TopK    int            // candidates scored (12)
 	WRank   float64        // weight of the order of the dictionaries (1.0)
@@ -275,7 +276,8 @@ func (r *Ranker) Rank(q Query, cands []Source) (Result, error) {
 	if len(scorable) < 2 {
 		return res, nil
 	}
-	lms, d, late, err := r.score(left, variants)
+	started := time.Now()
+	lms, d, late, err := score(r.s, left, variants, r.p.Budget)
 	if late {
 		res.Late = true
 		return res, nil
@@ -284,51 +286,86 @@ func (r *Ranker) Rank(q Query, cands []Source) (Result, error) {
 		return res, err
 	}
 	res.Model, res.Sentence = d, left
-	// Those not scored in the head (numeric, Lisp) get the mean, so that
-	// they stay about where they were.
-	fill := 0.0
-	for _, lm := range lms {
-		fill += lm
-	}
-	fill /= float64(len(lms))
-	for i := range head {
-		head[i].LM = fill
-	}
-	for j, i := range scorable {
-		head[i].LM = lms[j]
-		head[i].Scored = true
-	}
-	type keyed struct {
-		Ranked
-		rank int
-	}
-	ks := make([]keyed, len(head))
 	prefix := []rune(left)
-	for i, c := range head {
-		// Frequent confirmations in other contexts should not drown out
-		// the current sentence. Keep full priors on the unscored path.
-		c.Score = c.LM + c.Prior/2
-		// A whole dictionary expression is strong evidence, but still let
-		// the model overrule it. Never guess a missing okurigana here.
-		if c.Scored && (q.Consonant == "" || q.Okuri != "") && r.p.Phrases.Matches(prefix, c.Word+q.Okuri, q.Reading+q.Okuri) {
-			c.Score += 5
+	for j, i := range scorable {
+		c := &head[i]
+		c.LM, c.Scored = lms[j], true
+		// A whole dictionary expression is strong evidence. Never guess
+		// a missing okurigana for the phrase lookup.
+		if (q.Consonant == "" || q.Okuri != "") && r.p.Phrases.Matches(prefix, c.Word+q.Okuri, q.Reading+q.Okuri) {
+			c.Score = 5
 		}
-		c.HasScore = true
-		ks[i] = keyed{c, i}
 	}
-	slices.SortStableFunc(ks, func(a, b keyed) int { return cmp.Or(byScore(a.Score, b.Score), a.rank-b.rank) })
-	for i, k := range ks {
-		head[i] = k.Ranked
+	for i := range head {
+		// Keep full priors on the unscored path.
+		head[i].Score += head[i].LM + head[i].Prior/2
+		head[i].HasScore = true
 	}
+	if r.p.Refine != nil && left != "" {
+		r.refine(started, left, head, scorable, variants)
+		res.Model = time.Since(started)
+	}
+	// Numeric and Lisp candidates get the mean of the final model scores.
+	var fill float64
+	for _, i := range scorable {
+		fill += head[i].LM
+	}
+	fill /= float64(len(scorable))
+	for i := range head {
+		if !head[i].Scored {
+			head[i].LM = fill
+			head[i].Score += fill
+		}
+	}
+	slices.SortStableFunc(head, func(a, b Ranked) int { return byScore(a.Score, b.Score) })
 	res.Sure = left != "" && head[0].Scored && head[0].Score-head[1].Score >= r.p.Margin
 	return res, nil
 }
 
+// refine only compares alternatives that can still win. Unlike the first
+// pass it is optional: a timeout or error keeps the context-aware order.
+func (r *Ranker) refine(started time.Time, left string, head []Ranked, scorable []int, variants [][]Variant) {
+	const limit = 6.0
+	best := math.Inf(-1)
+	for _, i := range scorable {
+		best = max(best, head[i].Score)
+	}
+	var indices []int
+	var subset [][]Variant
+	for j, i := range scorable {
+		if best-head[i].Score < limit {
+			indices = append(indices, i)
+			subset = append(subset, variants[j])
+		}
+	}
+	remaining := r.p.Budget - time.Since(started)
+	if len(indices) < 2 || (r.p.Budget > 0 && remaining <= 0) {
+		return
+	}
+	lp, _, late, err := score(r.p.Refine, left, subset, remaining)
+	if late || err != nil || len(lp) != len(indices) {
+		return
+	}
+	for _, v := range lp {
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return
+		}
+	}
+	// Compare log odds within this reading. Bound the effect of rare
+	// spellings split into many tokens.
+	peak := slices.Max(lp)
+	for j, i := range indices {
+		delta := min(limit, 1.5*(peak-lp[j]))
+		head[i].Score -= delta
+		head[i].LM -= delta
+	}
+}
+
 // score asks the model, waiting at most Params.Budget (late: it did not
 // answer in time; its answer is then dropped).
-func (r *Ranker) score(left string, variants [][]Variant) (lms []float64, d time.Duration, late bool, err error) {
-	if r.p.Budget <= 0 {
-		lms, d, err = r.s.Score(left, "", variants)
+func score(s Scorer, left string, variants [][]Variant, budget time.Duration) (lms []float64, d time.Duration, late bool, err error) {
+	if budget <= 0 {
+		lms, d, err = s.Score(left, "", variants)
 		return lms, d, false, err
 	}
 	type answer struct {
@@ -338,10 +375,10 @@ func (r *Ranker) score(left string, variants [][]Variant) (lms []float64, d time
 	}
 	ch := make(chan answer, 1)
 	go func() {
-		lms, d, err := r.s.Score(left, "", variants)
+		lms, d, err := s.Score(left, "", variants)
 		ch <- answer{lms, d, err}
 	}()
-	t := time.NewTimer(r.p.Budget)
+	t := time.NewTimer(budget)
 	defer t.Stop()
 	select {
 	case a := <-ch:

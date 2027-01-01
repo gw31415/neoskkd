@@ -44,23 +44,24 @@ func (l *list) Set(s string) error { *l = append(*l, s); return nil }
 
 // common are the flags of serve and bench.
 type common struct {
-	backend, model  string
-	lex, variants   string
-	pre             string
-	dicts           list
-	gpuLayers       int
-	threads         int
-	topK, k         int
-	wRank, margin   float64
-	wUser           float64
-	halfLife        int
-	scale           float64
-	verbose, llamaV bool
+	backend, model, refine string
+	lex, variants          string
+	pre                    string
+	dicts                  list
+	gpuLayers              int
+	threads                int
+	topK, k                int
+	wRank, margin          float64
+	wUser                  float64
+	halfLife               int
+	scale                  float64
+	verbose, llamaV        bool
 }
 
 func (c *common) flags(fs *flag.FlagSet) {
 	fs.StringVar(&c.backend, "backend", "shunti", "the model: shunti (shuntelligence) or zenz (llama.cpp, built with -tags llama)")
 	fs.StringVar(&c.model, "model", "", "the model: shuntelligence-open-*.bin, or the gguf of zenz")
+	fs.StringVar(&c.refine, "refine", "", "shunti: rescore close candidates with this zenz GGUF (built with -tags llama)")
 	fs.StringVar(&c.lex, "lex", "", "shunti: the dictionary of the engine (kkc_lex_clean.bin; default: beside --model)")
 	fs.StringVar(&c.variants, "variants", "", "shunti: the table of variants (kkc_variants_clean.tsv; default: beside --model, if there)")
 	fs.IntVar(&c.k, "k", 40, "shunti: paths of the conversion")
@@ -103,7 +104,23 @@ var backends = map[string]func(c *common) (scorer, error){
 	"shunti": loadShunti,
 }
 
-func (c *common) loadModel() (scorer, error) {
+type models struct {
+	scorer
+	refine scorer
+	name   string
+}
+
+func (m *models) Close() {
+	if m.refine != nil {
+		m.refine.Close()
+	}
+	m.scorer.Close()
+}
+
+func (c *common) loadModel() (*models, error) {
+	if c.refine != "" && (c.backend != "shunti" || backends["zenz"] == nil) {
+		return nil, fmt.Errorf("--refine needs --backend shunti and a build with -tags llama")
+	}
 	if c.model == "" {
 		return nil, fmt.Errorf("no --model")
 	}
@@ -120,7 +137,19 @@ func (c *common) loadModel() (scorer, error) {
 		return nil, err
 	}
 	log.Printf("%s: loaded in %v", filepath.Base(c.model), time.Since(t0).Round(time.Millisecond))
-	return m, nil
+	ms := &models{scorer: m, name: modelName(c.model)}
+	if c.refine != "" {
+		cfg := *c
+		cfg.model = c.refine
+		ms.refine, err = backends["zenz"](&cfg)
+		if err != nil {
+			log.Printf("refinement unavailable, continuing with %s: %v", ms.name, err)
+			ms.refine = nil
+		} else {
+			ms.name += "+" + modelName(c.refine)
+		}
+	}
+	return ms, nil
 }
 
 func loadShunti(c *common) (scorer, error) {
@@ -285,8 +314,9 @@ func serve(args []string) error {
 		}
 		p := c.rankParams(false)
 		p.Budget = *budget
+		p.Refine = m.refine
 		p.Phrases = jisyo.IndexPhrases(ds)
-		e.SetRanker(rank.New(m, p), modelName(c.model))
+		e.SetRanker(rank.New(m, p), m.name)
 	}()
 	return e.Serve(ctx, l)
 }
@@ -372,9 +402,10 @@ func bench(args []string) error {
 	}
 	defer m.Close()
 	p := c.rankParams(*always)
+	p.Refine = m.refine
 	p.Phrases = jisyo.IndexPhrases(ds)
 	r := rank.New(m, p)
-	fmt.Printf("== %s (前文のみ)\n", filepath.Base(c.model))
+	fmt.Printf("== %s (前文のみ)\n", m.name)
 	ok, dictOK, n, sure, sureOK := 0, 0, 0, 0, 0
 	var times []time.Duration
 	for round := range *repeat {

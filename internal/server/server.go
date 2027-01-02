@@ -546,9 +546,14 @@ func (e *Engine) Serve(ctx context.Context, l net.Listener) error {
 // serveConn answers the requests of a connection in order.
 func (e *Engine) serveConn(ctx context.Context, c net.Conn) {
 	defer c.Close()
+	done := make(chan struct{})
+	defer close(done)
 	go func() {
-		<-ctx.Done()
-		c.Close()
+		select {
+		case <-ctx.Done():
+			c.Close()
+		case <-done:
+		}
 	}()
 	r := bufio.NewReaderSize(c, 64<<10)
 	w := bufio.NewWriter(c)

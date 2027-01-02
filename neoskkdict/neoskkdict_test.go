@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"net"
+	"os"
 	"path/filepath"
 	"slices"
 	"testing"
@@ -17,7 +18,17 @@ import (
 // fakeServer answers on a socket with answer, after delay.
 func fakeServer(t *testing.T, delay time.Duration, answer func(protocol.Request) protocol.Response) (string, *[]protocol.Request) {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "s.sock")
+	// Unix socket paths are short, even when TMPDIR is long.
+	dir, err := os.MkdirTemp("/tmp", "neoskkd-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.RemoveAll(dir); err != nil {
+			t.Error(err)
+		}
+	})
+	path := filepath.Join(dir, "s.sock")
 	l, err := net.Listen("unix", path)
 	if err != nil {
 		t.Fatal(err)
@@ -47,6 +58,27 @@ func fakeServer(t *testing.T, delay time.Duration, answer func(protocol.Request)
 		}
 	}()
 	return path, &got
+}
+
+func TestFakeServerSocketIsolation(t *testing.T) {
+	var dirs []string
+	for range 2 {
+		t.Run("server", func(t *testing.T) {
+			sock, _ := fakeServer(t, 0, nil)
+			dir := filepath.Dir(sock)
+			for _, previous := range dirs {
+				if dir == previous {
+					t.Errorf("socket directory reused: %s", dir)
+				}
+			}
+			dirs = append(dirs, dir)
+		})
+	}
+	for _, dir := range dirs {
+		if _, err := os.Stat(dir); !os.IsNotExist(err) {
+			t.Errorf("socket directory not removed: %s: %v", dir, err)
+		}
+	}
 }
 
 func TestLookupSure(t *testing.T) {

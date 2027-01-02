@@ -91,11 +91,22 @@ func TestLookup(t *testing.T) {
 
 func TestServe(t *testing.T) {
 	e := engine(t)
-	sock := filepath.Join(t.TempDir(), "d", "s.sock")
+	// Keep the Unix socket path short regardless of TMPDIR.
+	dir, err := os.MkdirTemp("/tmp", "neoskkd-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.RemoveAll(dir); err != nil {
+			t.Error(err)
+		}
+	})
+	sock := filepath.Join(dir, "d", "s.sock")
 	l, err := Listen(sock)
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { l.Close() })
 	if st, _ := os.Stat(sock); st.Mode().Perm() != 0o600 {
 		t.Errorf("mode %v", st.Mode())
 	}

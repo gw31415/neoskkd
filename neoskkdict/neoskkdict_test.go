@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -15,8 +16,28 @@ import (
 	"github.com/gw31415/neoskkd/protocol"
 )
 
-// fakeServer answers on a socket with answer, after delay.
-func fakeServer(t *testing.T, delay time.Duration, answer func(protocol.Request) protocol.Response) (string, *[]protocol.Request) {
+// recorder keeps the requests a fakeServer was asked, safe to read while
+// the server's goroutines still run.
+type recorder struct {
+	mu  sync.Mutex
+	got []protocol.Request
+}
+
+func (r *recorder) add(req protocol.Request) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.got = append(r.got, req)
+}
+
+// requests returns a copy of the requests received so far.
+func (r *recorder) requests() []protocol.Request {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.got)
+}
+
+// fakeServer answers on a socket with answer, after delay, and records the requests.
+func fakeServer(t *testing.T, delay time.Duration, answer func(protocol.Request) protocol.Response) (string, *recorder) {
 	t.Helper()
 	// Unix socket paths are short, even when TMPDIR is long.
 	dir, err := os.MkdirTemp("/tmp", "neoskkd-")
@@ -34,7 +55,7 @@ func fakeServer(t *testing.T, delay time.Duration, answer func(protocol.Request)
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { l.Close() })
-	var got []protocol.Request
+	rec := &recorder{}
 	go func() {
 		for {
 			c, err := l.Accept()
@@ -47,7 +68,7 @@ func fakeServer(t *testing.T, delay time.Duration, answer func(protocol.Request)
 				for sc.Scan() {
 					var req protocol.Request
 					json.Unmarshal(sc.Bytes(), &req)
-					got = append(got, req)
+					rec.add(req)
 					time.Sleep(delay)
 					resp := answer(req)
 					resp.ID = req.ID
@@ -57,7 +78,7 @@ func fakeServer(t *testing.T, delay time.Duration, answer func(protocol.Request)
 			}()
 		}
 	}()
-	return path, &got
+	return path, rec
 }
 
 func TestFakeServerSocketIsolation(t *testing.T) {
@@ -101,7 +122,7 @@ func TestLookupSure(t *testing.T) {
 	}
 	// The connection is kept.
 	d.LookupContext(context.Background(), engine.OkuriNasi, "こうえん", "教授の")
-	r := *got
+	r := got.requests()
 	if len(r) != 2 {
 		t.Fatalf("%+v", r)
 	}
@@ -168,7 +189,7 @@ func TestComplete(t *testing.T) {
 	if err != nil || len(es) != 1 || es[0].Word != "こうえんかい" || es[0].Candidates[0] != `講演会;(concat "a\073b")` {
 		t.Errorf("%+v %v", es, err)
 	}
-	if r := (*got)[0]; r.Op != "complete" || r.Prefix != "こうえん" || r.Client != "goda" {
+	if r := got.requests()[0]; r.Op != "complete" || r.Prefix != "こうえん" || r.Client != "goda" {
 		t.Errorf("%+v", r)
 	}
 }
